@@ -51,6 +51,8 @@ create table if not exists public.albums (
   suggested_by uuid references auth.users(id) on delete set null,
   created_at timestamptz not null default now()
 );
+-- Albums someone logged for themselves are kept too, outside the pool.
+alter table public.albums add column if not exists in_pool boolean not null default true;
 create unique index if not exists albums_spotify_id_key on public.albums (spotify_id);
 create unique index if not exists albums_apple_id_key on public.albums (apple_id);
 
@@ -100,6 +102,28 @@ create table if not exists public.reviews (
   updated_at timestamptz not null default now(),
   primary key (week_id, user_id),
   check (submitted_at is null or score is not null)
+);
+
+-- A member's own listen of an album, outside the weekly club album (one per person per album).
+create table if not exists public.listens (
+  album_id uuid not null references public.albums(id) on delete cascade,
+  user_id uuid not null references auth.users(id) on delete cascade,
+  score numeric(3,1) not null check (score between 0 and 10),
+  favorite_track text not null default '' check (char_length(favorite_track) <= 200),
+  would_relisten boolean,
+  body text not null default '' check (char_length(body) <= 5000),
+  listened_on date not null default current_date,
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now(),
+  primary key (album_id, user_id)
+);
+
+-- Albums someone saved to listen to later.
+create table if not exists public.saved (
+  album_id uuid not null references public.albums(id) on delete cascade,
+  user_id uuid not null references auth.users(id) on delete cascade,
+  created_at timestamptz not null default now(),
+  primary key (album_id, user_id)
 );
 
 -- =====================================================================
@@ -184,7 +208,7 @@ language sql stable security definer set search_path = public, pg_temp as $$
     ) order by a.created_at desc), '[]'::jsonb)
   from albums a
   left join locks l on l.album_id = a.id
-  where not exists (select 1 from weeks w where w.album_id = a.id)
+  where a.in_pool and not exists (select 1 from weeks w where w.album_id = a.id)
 $$;
 
 -- One week as the caller may see it: reviews and the suggester only after the reveal.
@@ -195,6 +219,7 @@ declare
   v_week weeks;
   v_album albums;
   v_revealed boolean;
+  v_unlocked boolean;
 begin
   select * into v_week from weeks where id = p_week;
   if not found then return null; end if;
@@ -202,12 +227,16 @@ begin
   if v_week.album_id is not null then
     select * into v_album from albums where id = v_week.album_id;
   end if;
+  -- Scores show once you've given your own: a review on the record, or a listen you logged earlier.
+  v_unlocked := exists (select 1 from reviews r where r.week_id = v_week.id and r.user_id = v_me and r.submitted_at is not null)
+             or exists (select 1 from listens l where l.album_id = v_week.album_id and l.user_id = v_me);
   return jsonb_build_object(
     'id', v_week.id,
     'starts_at', v_week.starts_at,
     'ends_at', v_week.ends_at,
     'revealed_at', v_week.revealed_at,
     'chosen_by', v_week.chosen_by,
+    'unlocked', v_unlocked,
     'album', case when v_week.album_id is null then null else album_json(v_album, true) end,
     'suggested_by_me', coalesce(v_album.suggested_by = v_me, false),
     'suggester', case when v_revealed and v_album.suggested_by is not null then
@@ -218,14 +247,30 @@ begin
           'submitted', r.submitted_at is not null) order by m.joined_at), '[]'::jsonb)
         from members m left join reviews r on r.week_id = v_week.id and r.user_id = m.user_id),
     'my_review', (select review_json(r) from reviews r where r.week_id = v_week.id and r.user_id = v_me),
+    -- Ordered by score only for people who may see scores, so the order doesn't give them away.
     'reviews', case when v_revealed then
-        (select coalesce(jsonb_agg(review_json(r) || jsonb_build_object('name', m.display_name)
-            order by r.score desc, r.submitted_at), '[]'::jsonb)
+        (select coalesce(jsonb_agg(jsonb_build_object(
+            'user_id', r.user_id, 'name', m.display_name,
+            'score', case when v_unlocked then r.score end,
+            'would_relisten', case when v_unlocked then r.would_relisten end,
+            'favorite_track', r.favorite_track, 'body', r.body,
+            'submitted_at', r.submitted_at, 'is_late', r.is_late, 'updated_at', r.updated_at)
+            order by case when v_unlocked then r.score end desc nulls last, r.submitted_at), '[]'::jsonb)
            from reviews r join members m on m.user_id = r.user_id
           where r.week_id = v_week.id and r.submitted_at is not null) end,
-    'average', case when v_revealed then
+    'average', case when v_revealed and v_unlocked then
         (select round(avg(r.score), 1) from reviews r
-          where r.week_id = v_week.id and r.submitted_at is not null) end
+          where r.week_id = v_week.id and r.submitted_at is not null) end,
+    -- Listens logged while the album was still in the pool: revealed with the club's reviews.
+    'heard_before', case when v_revealed and v_week.album_id is not null then
+        (select coalesce(jsonb_agg(jsonb_build_object(
+            'user_id', l.user_id, 'name', m.display_name,
+            'score', case when v_unlocked then l.score end,
+            'would_relisten', case when v_unlocked then l.would_relisten end,
+            'favorite_track', l.favorite_track, 'body', l.body, 'listened_on', l.listened_on)
+            order by l.created_at), '[]'::jsonb)
+           from listens l join members m on m.user_id = l.user_id
+          where l.album_id = v_week.album_id) end
   );
 end $$;
 
@@ -240,6 +285,7 @@ language plpgsql volatile security definer set search_path = public, pg_temp as 
 declare
   v_prev_by uuid;
   v_prev_genre text;
+  v_members int := (select count(*) from members);
   v_pick uuid;
 begin
   select a.suggested_by, lower(btrim(a.genre)) into v_prev_by, v_prev_genre
@@ -247,19 +293,32 @@ begin
    where w.id < p_week
    order by w.id desc limit 1;
 
-  select a.id into v_pick
-    from albums a
-   where not exists (select 1 from weeks w where w.album_id = a.id)
-     and not exists (select 1 from locks l where l.album_id = a.id)
-     and a.id is distinct from p_exclude
+  select c.id into v_pick
+    from (
+      select a.id, a.suggested_by, a.genre,
+             -- How many members have heard it: "I've heard it" labels plus logged listens.
+             (select count(*) from (
+                select h.user_id from heard h where h.album_id = a.id
+                union
+                select l.user_id from listens l where l.album_id = a.id) u) as heard
+        from albums a
+       where a.in_pool
+         and not exists (select 1 from weeks w where w.album_id = a.id)
+         and not exists (select 1 from locks l where l.album_id = a.id)
+         and a.id is distinct from p_exclude
+    ) c
    order by
+     -- Albums most of the club has heard only come up when nothing else is left.
+     case when v_members > 0 and c.heard * 2 > v_members then 1 else 0 end,
+     -- Avoid last week's suggester and genre where possible.
      case
-       when (v_prev_by is null or a.suggested_by is distinct from v_prev_by)
-        and (coalesce(v_prev_genre, '') = '' or lower(btrim(a.genre)) <> v_prev_genre) then 0
-       when v_prev_by is null or a.suggested_by is distinct from v_prev_by then 1
+       when (v_prev_by is null or c.suggested_by is distinct from v_prev_by)
+        and (coalesce(v_prev_genre, '') = '' or lower(btrim(c.genre)) <> v_prev_genre) then 0
+       when v_prev_by is null or c.suggested_by is distinct from v_prev_by then 1
        else 2
      end,
-     random()
+     -- A weighted lottery: every member who has heard an album lowers its odds.
+     -ln(1 - random()) * (1 + c.heard)
    limit 1;
   return v_pick;
 end $$;
@@ -437,6 +496,8 @@ declare
   v_track_count int;
   v_duration int;
   v_played int;
+  v_existing uuid;
+  v_existing_in_pool boolean;
 begin
   if v_title = '' or v_artist = '' then raise exception 'An album needs a title and an artist.'; end if;
   if char_length(v_title) > 200 or char_length(v_artist) > 200 then raise exception 'That title or artist name is too long.'; end if;
@@ -460,11 +521,33 @@ begin
       or (lower(a.title) = lower(v_title) and lower(a.artist) = lower(v_artist) and a.year is not distinct from v_year)
    limit 1;
   if v_played is not null then raise exception 'The club already listened to that one, in week %.', v_played; end if;
-  if exists (select 1 from albums a
-              where (v_spotify is not null and a.spotify_id = v_spotify)
-                 or (v_apple is not null and a.apple_id = v_apple)
-                 or (lower(a.title) = lower(v_title) and lower(a.artist) = lower(v_artist) and a.year is not distinct from v_year)) then
+  select a.id, a.in_pool into v_existing, v_existing_in_pool from albums a
+   where (v_spotify is not null and a.spotify_id = v_spotify)
+      or (v_apple is not null and a.apple_id = v_apple)
+      or (lower(a.title) = lower(v_title) and lower(a.artist) = lower(v_artist) and a.year is not distinct from v_year)
+   order by a.in_pool desc
+   limit 1;
+  if v_existing is not null and v_existing_in_pool then
     raise exception 'That album is already in the pool.';
+  end if;
+  if v_existing is not null then
+    -- Someone logged it for themselves; now it joins the pool as this person's suggestion.
+    update albums set
+      in_pool = true,
+      suggested_by = v_member.user_id,
+      pitch = btrim(coalesce(p->>'pitch', '')),
+      genre = coalesce(nullif(btrim(coalesce(p->>'genre', '')), ''), genre),
+      country = coalesce(nullif(btrim(coalesce(p->>'country', '')), ''), country),
+      language = coalesce(nullif(btrim(coalesce(p->>'language', '')), ''), language),
+      cover_url = case when cover_url = '' then left(v_cover, 500) else cover_url end,
+      spotify_id = coalesce(spotify_id, v_spotify),
+      apple_id = coalesce(apple_id, v_apple),
+      year = coalesce(year, v_year),
+      track_count = coalesce(track_count, v_track_count),
+      duration_ms = coalesce(duration_ms, v_duration),
+      tracks = case when jsonb_array_length(tracks) = 0 and jsonb_typeof(p->'tracks') = 'array' then p->'tracks' else tracks end
+    where id = v_existing;
+    return get_state();
   end if;
 
   insert into albums (title, artist, year, genre, country, language, cover_url, spotify_id, apple_id,
@@ -522,7 +605,13 @@ begin
   if exists (select 1 from weeks where album_id = p_album) then
     raise exception 'Albums the club has listened to stay in the catalogue.';
   end if;
-  delete from albums where id = p_album;
+  if exists (select 1 from listens where album_id = p_album) or exists (select 1 from saved where album_id = p_album) then
+    -- People logged or saved it, so it leaves the pool but stays in their records.
+    update albums set in_pool = false where id = p_album;
+    delete from locks where album_id = p_album;
+  else
+    delete from albums where id = p_album;
+  end if;
   return get_state();
 end $$;
 
@@ -554,7 +643,7 @@ begin
   if p_starts_on is null or week_on(v_no) <> p_starts_on then raise exception 'Pick one of the listed weeks.'; end if;
   if v_no <= v_now_no then raise exception 'That week has already started.'; end if;
   if v_no > v_now_no + 26 then raise exception 'You can lock up to 26 weeks ahead.'; end if;
-  if not exists (select 1 from albums where id = p_album) then raise exception 'That album isn''t in the pool any more.'; end if;
+  if not exists (select 1 from albums where id = p_album and in_pool) then raise exception 'That album isn''t in the pool any more.'; end if;
   if exists (select 1 from weeks where album_id = p_album) then raise exception 'The club has already listened to that one.'; end if;
   if exists (select 1 from paused_weeks where starts_on = p_starts_on) then raise exception 'The club is taking that week off.'; end if;
   if exists (select 1 from locks where locked_by = v_member.user_id) then
@@ -669,6 +758,255 @@ begin
     delete from paused_weeks where starts_on = p_starts_on;
   end if;
   return get_state();
+end $$;
+
+-- =====================================================================
+-- Records: everyone's listens, club albums and their own
+-- =====================================================================
+-- Rules: everyone sees written reviews, but scores only once they've given their own score for
+-- that album. Listens of an album that's waiting in the pool (or is this week's, before the
+-- reveal) stay sealed: others only see who has heard it.
+
+-- Every score given to an album: listens, plus club reviews once that week is revealed.
+create or replace function public.album_entries(p_album uuid)
+returns table (user_id uuid, score numeric, at timestamptz, kind text)
+language sql stable security definer set search_path = public, pg_temp as $$
+  select l.user_id, l.score, l.updated_at, 'listen' from listens l where l.album_id = p_album
+  union all
+  select r.user_id, r.score, r.submitted_at, 'review'
+    from reviews r join weeks w on w.id = r.week_id
+   where w.album_id = p_album and r.submitted_at is not null and w.revealed_at is not null
+$$;
+
+-- An album that's already known (same Spotify or Apple id, or title, artist and year), or a new one outside the pool.
+create or replace function public.find_or_add_album(p jsonb, p_by uuid) returns uuid
+language plpgsql volatile security definer set search_path = public, pg_temp as $$
+declare
+  v_title text := btrim(coalesce(p->>'title', ''));
+  v_artist text := btrim(coalesce(p->>'artist', ''));
+  v_spotify text := nullif(btrim(coalesce(p->>'spotify_id', '')), '');
+  v_cover text := btrim(coalesce(p->>'cover_url', ''));
+  v_year int;
+  v_apple bigint;
+  v_track_count int;
+  v_duration int;
+  v_id uuid;
+begin
+  if v_title = '' or v_artist = '' then raise exception 'An album needs a title and an artist.'; end if;
+  if char_length(v_title) > 200 or char_length(v_artist) > 200 then raise exception 'That title or artist name is too long.'; end if;
+  begin
+    v_year := nullif(p->>'year', '')::int;
+    v_apple := nullif(p->>'apple_id', '')::bigint;
+    v_track_count := nullif(p->>'track_count', '')::int;
+    v_duration := nullif(p->>'duration_ms', '')::int;
+  exception when others then
+    raise exception 'Some of the album details aren''t valid numbers.';
+  end;
+  if v_year is not null and (v_year < 1800 or v_year > 2100) then raise exception 'That year doesn''t look right.'; end if;
+  if v_spotify is not null and v_spotify !~ '^[A-Za-z0-9]{22}$' then raise exception 'That doesn''t look like a Spotify album link.'; end if;
+  if v_cover !~ '^https://' then v_cover := ''; end if;
+  perform check_album_text(p);
+  select a.id into v_id from albums a
+   where (v_spotify is not null and a.spotify_id = v_spotify)
+      or (v_apple is not null and a.apple_id = v_apple)
+      or (lower(a.title) = lower(v_title) and lower(a.artist) = lower(v_artist) and a.year is not distinct from v_year)
+   order by exists (select 1 from weeks w where w.album_id = a.id) desc, a.in_pool desc
+   limit 1;
+  if v_id is not null then return v_id; end if;
+  insert into albums (title, artist, year, genre, country, language, cover_url, spotify_id, apple_id,
+                      track_count, duration_ms, tracks, pitch, suggested_by, in_pool)
+  values (v_title, v_artist, v_year,
+          btrim(coalesce(p->>'genre', '')), btrim(coalesce(p->>'country', '')), btrim(coalesce(p->>'language', '')),
+          left(v_cover, 500), v_spotify, v_apple, v_track_count, v_duration,
+          case when jsonb_typeof(p->'tracks') = 'array' then p->'tracks' else '[]'::jsonb end,
+          '', p_by, false)
+  returning id into v_id;
+  return v_id;
+end $$;
+
+-- Every album in the club's records, as the caller may see it, most recent first.
+create or replace function public.get_records() returns jsonb
+language plpgsql volatile security definer set search_path = public, pg_temp as $$
+declare
+  v_member members := require_member();
+  v_me uuid := v_member.user_id;
+begin
+  return coalesce((
+    select jsonb_agg(r.j order by r.last_at desc nulls last)
+    from (
+      select album_json(al) || jsonb_build_object(
+          'status', st.status,
+          'week', w.id,
+          'sealed', st.sealed,
+          'unlocked', st.unlocked,
+          'added_by_me', coalesce(al.suggested_by = v_me, false),
+          'saved', exists (select 1 from saved sv where sv.album_id = al.id and sv.user_id = v_me),
+          'listeners', (select coalesce(jsonb_agg(jsonb_build_object('user_id', x.user_id, 'name', m.display_name) order by x.at), '[]'::jsonb)
+                          from (select e.user_id, min(e.at) as at from album_entries(al.id) e group by e.user_id) x
+                          join members m on m.user_id = x.user_id),
+          'mine', (select e.score from album_entries(al.id) e where e.user_id = v_me order by e.kind desc limit 1),
+          'average', case when st.unlocked and not st.sealed then
+              (select round(avg(e.score), 1) from album_entries(al.id) e
+                where e.kind = case when st.status = 'club' then 'review' else 'listen' end) end
+        ) as j,
+        greatest((select max(e.at) from album_entries(al.id) e), w.revealed_at,
+                 (select sv.created_at from saved sv where sv.album_id = al.id and sv.user_id = v_me)) as last_at
+      from albums al
+      left join weeks w on w.album_id = al.id
+      cross join lateral (select
+          case when w.id is not null then 'club' when al.in_pool then 'pool' else 'personal' end as status,
+          (w.id is null and al.in_pool) or (w.id is not null and w.revealed_at is null) as sealed,
+          exists (select 1 from album_entries(al.id) e where e.user_id = v_me) as unlocked) st
+      where (w.id is not null and w.revealed_at is not null)
+         or exists (select 1 from listens l where l.album_id = al.id)
+         or exists (select 1 from saved sv where sv.album_id = al.id and sv.user_id = v_me)
+    ) r
+  ), '[]'::jsonb);
+end $$;
+
+-- One album's page: its details, your own listen or review, and everyone else's.
+create or replace function public.get_album_detail(p_album uuid) returns jsonb
+language plpgsql volatile security definer set search_path = public, pg_temp as $$
+declare
+  v_member members := require_member();
+  v_me uuid := v_member.user_id;
+  v_album albums;
+  v_week weeks;
+  v_sealed boolean;
+  v_unlocked boolean;
+begin
+  perform tick();
+  select * into v_album from albums where id = p_album;
+  if not found then raise exception 'That album isn''t in the records any more.'; end if;
+  select * into v_week from weeks where album_id = p_album;
+  v_sealed := (v_week.id is null and v_album.in_pool) or (v_week.id is not null and v_week.revealed_at is null);
+  v_unlocked := exists (select 1 from album_entries(p_album) e where e.user_id = v_me);
+  return album_json(v_album, true) || jsonb_build_object(
+    'status', case when v_week.id is not null then 'club' when v_album.in_pool then 'pool' else 'personal' end,
+    'sealed', v_sealed,
+    'unlocked', v_unlocked,
+    'added_by_me', coalesce(v_album.suggested_by = v_me, false),
+    'saved', exists (select 1 from saved s where s.album_id = p_album and s.user_id = v_me),
+    'week', case when v_week.id is null then null else jsonb_build_object(
+        'id', v_week.id, 'starts_at', v_week.starts_at, 'ends_at', v_week.ends_at, 'revealed_at', v_week.revealed_at,
+        'average', case when v_unlocked and v_week.revealed_at is not null then
+            (select round(avg(r.score), 1) from reviews r where r.week_id = v_week.id and r.submitted_at is not null) end,
+        'suggester', case when v_week.revealed_at is not null then
+            (select jsonb_build_object('user_id', m.user_id, 'name', m.display_name) from members m where m.user_id = v_album.suggested_by) end,
+        'my_review', (select review_json(r) from reviews r where r.week_id = v_week.id and r.user_id = v_me)) end,
+    'my_listen', (select jsonb_build_object('score', l.score, 'favorite_track', l.favorite_track,
+                    'would_relisten', l.would_relisten, 'body', l.body, 'listened_on', l.listened_on, 'updated_at', l.updated_at)
+                    from listens l where l.album_id = p_album and l.user_id = v_me),
+    'heard_by', (select coalesce(jsonb_agg(m.display_name order by l.created_at), '[]'::jsonb)
+                   from listens l join members m on m.user_id = l.user_id
+                  where l.album_id = p_album and l.user_id <> v_me),
+    'entries', case when v_sealed then '[]'::jsonb else (
+      select coalesce(jsonb_agg(x.j order by x.sort_score desc nulls last, x.at), '[]'::jsonb) from (
+        select jsonb_build_object('kind', 'review', 'user_id', r.user_id, 'name', m.display_name,
+                 'score', case when v_unlocked then r.score end,
+                 'would_relisten', case when v_unlocked then r.would_relisten end,
+                 'favorite_track', r.favorite_track, 'body', r.body, 'is_late', r.is_late, 'at', r.submitted_at) as j,
+               case when v_unlocked then r.score end as sort_score, r.submitted_at as at
+          from reviews r join members m on m.user_id = r.user_id
+         where r.week_id = v_week.id and r.submitted_at is not null and r.user_id <> v_me
+        union all
+        select jsonb_build_object('kind', 'listen', 'user_id', l.user_id, 'name', m.display_name,
+                 'score', case when v_unlocked then l.score end,
+                 'would_relisten', case when v_unlocked then l.would_relisten end,
+                 'favorite_track', l.favorite_track, 'body', l.body, 'heard_before', v_week.id is not null,
+                 'listened_on', l.listened_on, 'at', l.updated_at),
+               case when v_unlocked then l.score end, l.updated_at
+          from listens l join members m on m.user_id = l.user_id
+         where l.album_id = p_album and l.user_id <> v_me) x) end
+  );
+end $$;
+
+-- Log your own listen of an album (or update it). If it's waiting in the pool, you're marked as
+-- having heard it and your listen stays sealed until the club plays it; if you suggested it, you
+-- can take it out of the pool instead (p_withdraw).
+create or replace function public.log_listen(
+  p_album uuid, p jsonb, p_score numeric, p_favorite_track text, p_would_relisten boolean, p_body text,
+  p_withdraw boolean default false
+) returns jsonb
+language plpgsql volatile security definer set search_path = public, pg_temp as $$
+declare
+  v_member members := require_member();
+  v_id uuid := p_album;
+  v_album albums;
+  v_week int;
+  v_score numeric := round(p_score, 1);
+  v_now timestamptz := clock();
+begin
+  perform pg_advisory_xact_lock(hashtext('for-the-record-album'));
+  if v_score is null then raise exception 'Add a score.'; end if;
+  if v_score < 0 or v_score > 10 then raise exception 'Scores go from 0.0 to 10.0.'; end if;
+  if char_length(coalesce(p_body, '')) > 5000 then raise exception 'Keep your review under 5,000 characters.'; end if;
+  if v_id is null then v_id := find_or_add_album(coalesce(p, '{}'::jsonb), v_member.user_id); end if;
+  select * into v_album from albums where id = v_id;
+  if not found then raise exception 'That album isn''t in the records any more.'; end if;
+  select id into v_week from weeks where album_id = v_id;
+  if v_week is not null then
+    raise exception 'That was the club''s album in week %, so add your review to that week instead.', v_week;
+  end if;
+  if v_album.in_pool then
+    if coalesce(p_withdraw, false) then
+      if v_album.suggested_by is distinct from v_member.user_id then
+        raise exception 'Only whoever suggested it can take it out of the pool.';
+      end if;
+      update albums set in_pool = false where id = v_id;
+      delete from locks where album_id = v_id;
+    else
+      insert into heard (album_id, user_id) values (v_id, v_member.user_id) on conflict do nothing;
+    end if;
+  end if;
+  insert into listens as l (album_id, user_id, score, favorite_track, would_relisten, body, listened_on, created_at, updated_at)
+  values (v_id, v_member.user_id, v_score, left(btrim(coalesce(p_favorite_track, '')), 200), p_would_relisten,
+          coalesce(p_body, ''), (v_now at time zone v_member.time_zone)::date, v_now, v_now)
+  on conflict (album_id, user_id) do update set
+    score = excluded.score,
+    favorite_track = excluded.favorite_track,
+    would_relisten = excluded.would_relisten,
+    body = excluded.body,
+    updated_at = excluded.updated_at;
+  delete from saved where album_id = v_id and user_id = v_member.user_id;
+  return jsonb_build_object('album_id', v_id, 'records', get_records());
+end $$;
+
+-- Albums nobody needs any more: not in the pool, never played, no listens, not saved.
+create or replace function public.forget_album(p_album uuid) returns void
+language sql volatile security definer set search_path = public, pg_temp as $$
+  delete from albums a
+   where a.id = p_album and not a.in_pool
+     and not exists (select 1 from weeks w where w.album_id = a.id)
+     and not exists (select 1 from listens l where l.album_id = a.id)
+     and not exists (select 1 from saved s where s.album_id = a.id)
+$$;
+
+create or replace function public.delete_listen(p_album uuid) returns jsonb
+language plpgsql volatile security definer set search_path = public, pg_temp as $$
+declare v_member members := require_member();
+begin
+  delete from listens where album_id = p_album and user_id = v_member.user_id;
+  perform forget_album(p_album);
+  return get_records();
+end $$;
+
+-- Save an album to listen to later (or unsave it). Saves are private to you.
+create or replace function public.set_saved(p_album uuid, p jsonb, p_saved boolean) returns jsonb
+language plpgsql volatile security definer set search_path = public, pg_temp as $$
+declare
+  v_member members := require_member();
+  v_id uuid := p_album;
+begin
+  if coalesce(p_saved, false) then
+    if v_id is null then v_id := find_or_add_album(coalesce(p, '{}'::jsonb), v_member.user_id); end if;
+    if not exists (select 1 from albums where id = v_id) then raise exception 'That album isn''t in the records any more.'; end if;
+    insert into saved (album_id, user_id) values (v_id, v_member.user_id) on conflict do nothing;
+  else
+    delete from saved where album_id = v_id and user_id = v_member.user_id;
+    perform forget_album(v_id);
+  end if;
+  return jsonb_build_object('album_id', v_id, 'records', get_records());
 end $$;
 
 -- =====================================================================
@@ -787,9 +1125,12 @@ alter table public.paused_weeks enable row level security;
 alter table public.heard enable row level security;
 alter table public.reviews enable row level security;
 alter table public.spotify_token enable row level security;
+alter table public.listens enable row level security;
+alter table public.saved enable row level security;
 
 revoke all on table public.club, public.members, public.albums, public.weeks, public.locks,
-  public.paused_weeks, public.heard, public.reviews, public.spotify_token from anon, authenticated;
+  public.paused_weeks, public.heard, public.reviews, public.spotify_token, public.listens, public.saved
+  from anon, authenticated;
 
 revoke execute on all functions in schema public from public, anon, authenticated;
 grant execute on function
@@ -805,7 +1146,12 @@ grant execute on function
   public.save_review(int, numeric, text, boolean, text, boolean),
   public.admin_redraw(),
   public.admin_set_paused(date, boolean),
-  public.spotify_albums(text)
+  public.spotify_albums(text),
+  public.get_records(),
+  public.get_album_detail(uuid),
+  public.log_listen(uuid, jsonb, numeric, text, boolean, text, boolean),
+  public.delete_listen(uuid),
+  public.set_saved(uuid, jsonb, boolean)
 to authenticated;
 
 -- =====================================================================

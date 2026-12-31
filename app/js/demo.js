@@ -108,6 +108,18 @@ export async function createDemoBackend() {
     for (const [who, title] of heard) {
       if (ids[title]) await rpcAs(byName[who], 'set_heard', { p_album: ids[title], p_heard: true });
     }
+    // A couple of listens outside the club, so Records has something in it: Sam took his own
+    // suggestion out of the pool to listen now, and Theo couldn't wait for Kid A (sealed for the others).
+    const listens = [
+      ['Sam', 'Blue', 8.4, 'A Case of You', true, 'Why did nobody make me do this sooner.', true],
+      ['Theo', 'Kid A', 9.2, 'Idioteque', true, 'Couldn’t wait. Sorry.', false],
+    ];
+    for (const [who, title, score, fav, again, body, withdraw] of listens) {
+      if (!ids[title]) continue;
+      await rpcAs(byName[who], 'log_listen', {
+        p_album: ids[title], p: null, p_score: score, p_favorite_track: fav, p_would_relisten: again, p_body: body, p_withdraw: withdraw,
+      });
+    }
   }
 
   await install();

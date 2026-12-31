@@ -355,6 +355,128 @@ await step("Spotify lookups are for members, and say when Spotify isn't set up",
   } finally { await db.exec('reset role;'); }
 });
 
+// --- Records: listens outside the weekly album ---------------------------------------------
+const listen = (score, x = {}) => ({
+  p_score: score, p_favorite_track: x.fav ?? '', p_would_relisten: x.relisten ?? null, p_body: x.body ?? '', p_withdraw: x.withdraw ?? false,
+});
+const rec = async (who, title) => (await call(U[who], 'get_records')).find((a) => a.title === title);
+
+await step('your own listens: written reviews show, scores wait until you have listened', async () => {
+  const r = await call(U.ana, 'log_listen', { p_album: null, p: album('Solo One', 'Artist S', 'Jazz'), ...listen(8, { body: 'Late-night record', relisten: true }) });
+  const id = r.album_id;
+  assert.ok(id);
+  assert.ok(!(await call(U.ana, 'get_state')).pool.some((a) => a.id === id), 'a personal listen stays out of the pool');
+  let row = await rec('ben', 'Solo One');
+  assert.equal(row.status, 'personal');
+  assert.equal(row.unlocked, false);
+  assert.equal(row.average, null);
+  assert.deepEqual(row.listeners.map((l) => l.name), ['Ana']);
+  let d = await call(U.ben, 'get_album_detail', { p_album: id });
+  assert.equal(d.entries[0].body, 'Late-night record');
+  assert.equal(d.entries[0].score, null);
+  assert.equal(d.entries[0].would_relisten, null);
+  await call(U.ben, 'log_listen', { p_album: id, p: null, ...listen(6) });
+  d = await call(U.ben, 'get_album_detail', { p_album: id });
+  assert.equal(Number(d.entries[0].score), 8);
+  assert.equal(Number(d.my_listen.score), 6);
+  row = await rec('ben', 'Solo One');
+  assert.equal(Number(row.average), 7);
+  assert.equal(Number(row.mine), 6);
+});
+await step('logging an album from the pool seals it and marks you as having heard it', async () => {
+  await suggest('cleo', album('Pool Gem', 'Artist P', 'Folk'));
+  const id = await idOf('Pool Gem');
+  await call(U.ana, 'log_listen', { p_album: id, p: null, ...listen(9, { body: 'Do not skip track two' }) });
+  const s = await call(U.ben, 'get_state');
+  assert.deepEqual(s.pool.find((a) => a.id === id).heard_by, ['Ana']);
+  const row = await rec('ben', 'Pool Gem');
+  assert.equal(row.status, 'pool');
+  assert.equal(row.sealed, true);
+  const d = await call(U.ben, 'get_album_detail', { p_album: id });
+  assert.deepEqual(d.entries, []);
+  assert.deepEqual(d.heard_by, ['Ana']);
+  assert.equal(Number((await rec('ana', 'Pool Gem')).mine), 9, 'you still see your own');
+});
+await step('only the suggester can take an album out of the pool by logging it', async () => {
+  const id = await idOf('Pool Gem');
+  await fails(U.ben, 'log_listen', { p_album: id, p: null, ...listen(5, { withdraw: true }) }, /Only whoever suggested it/);
+  await call(U.cleo, 'log_listen', { p_album: id, p: null, ...listen(7, { withdraw: true }) });
+  assert.ok(!(await call(U.ben, 'get_state')).pool.some((a) => a.id === id));
+  const d = await call(U.ben, 'get_album_detail', { p_album: id });
+  assert.equal(d.status, 'personal');
+  assert.equal(d.entries.length, 2, 'out of the pool, the listens are no longer sealed');
+  assert.ok(d.entries.every((e) => e.score === null), 'but the scores still wait for Ben');
+});
+await step('suggesting an album someone logged for themselves puts it in the pool', async () => {
+  const solo = await rec('dev', 'Solo One');
+  const s = await call(U.dev, 'suggest_album', { p: { title: 'Solo One', artist: 'Artist S', year: 2000, pitch: 'Ana and Ben loved it' } });
+  const inPool = s.pool.find((a) => a.id === solo.id);
+  assert.ok(inPool, 'it joined the pool');
+  assert.equal(inPool.mine, true);
+  assert.equal(inPool.pitch, 'Ana and Ben loved it');
+  await fails(U.ana, 'suggest_album', { p: { title: 'Solo One', artist: 'Artist S', year: 2000 } }, /already in the pool/);
+});
+await step('removing a pool album that someone logged keeps their listen', async () => {
+  await suggest('dev', album('Gem Two', 'Artist G', 'Soul'));
+  const id = await idOf('Gem Two');
+  await call(U.ana, 'log_listen', { p_album: id, p: null, ...listen(5) });
+  await call(U.henri, 'remove_album', { p_album: id });
+  assert.ok(!(await call(U.henri, 'get_state')).pool.some((a) => a.id === id));
+  assert.equal((await rec('ana', 'Gem Two')).status, 'personal');
+});
+await step('the draw leaves out albums most of the club has heard', async () => {
+  await db.exec('begin');
+  try {
+    const [x] = (await db.query("select id from albums where title = 'Solo One'")).rows;
+    await db.query('delete from albums a where a.in_pool and a.id <> $1 and not exists (select 1 from weeks w where w.album_id = a.id)', [x.id]);
+    await db.query('insert into heard (album_id, user_id) values ($1, $2) on conflict do nothing', [x.id, U.cleo]);
+    const [y] = (await db.query("insert into albums (title, artist, genre, in_pool) values ('Fresh Ears', 'Artist F', 'Ambient', true) returning id")).rows;
+    for (let i = 0; i < 20; i++) {
+      assert.equal((await db.query('select public.draw_album(99) as id')).rows[0].id, y.id, 'three of five have heard Solo One');
+    }
+    await db.query('delete from albums where id = $1', [y.id]);
+    assert.equal((await db.query('select public.draw_album(99) as id')).rows[0].id, x.id, 'unless nothing else is left');
+  } finally { await db.exec('rollback'); }
+});
+await step('club scores stay hidden until you have put in your own review', async () => {
+  await call(U.ana, 'save_review', rv(12, 8.5, true, { body: 'Ambient done right', relisten: true }));
+  now = et('2027-03-28 23:01');
+  let s = await call(U.ben, 'get_state');
+  assert.equal(s.previous.id, 12);
+  assert.equal(s.previous.unlocked, false);
+  assert.equal(s.previous.reviews[0].body, 'Ambient done right');
+  assert.equal(s.previous.reviews[0].score, null);
+  assert.equal(s.previous.reviews[0].would_relisten, null);
+  assert.equal(s.previous.average, null);
+  s = await call(U.ana, 'get_state');
+  assert.equal(Number(s.previous.reviews[0].score), 8.5);
+  assert.equal(Number(s.previous.average), 8.5);
+  s = await call(U.ben, 'save_review', rv(12, 6.5, true));
+  assert.equal(s.previous.unlocked, true);
+  assert.equal(Number(s.previous.average), 7.5);
+  const d = await call(U.ben, 'get_album_detail', { p_album: s.previous.album.id });
+  assert.equal(Number(d.week.average), 7.5);
+  await fails(U.ben, 'log_listen', { p_album: s.previous.album.id, p: null, ...listen(5) }, /club's album in week 12/);
+});
+await step('saving albums for later', async () => {
+  let r = await call(U.ben, 'set_saved', { p_album: null, p: album('Later One', 'Artist L', 'Pop'), p_saved: true });
+  const row = r.records.find((a) => a.title === 'Later One');
+  assert.equal(row.saved, true);
+  assert.ok(!(await call(U.ana, 'get_records')).some((a) => a.title === 'Later One'), 'saves are private');
+  r = await call(U.ben, 'set_saved', { p_album: row.id, p: null, p_saved: false });
+  assert.equal((await sql("select count(*)::int as n from albums where title = 'Later One'"))[0].n, 0, 'unsaved and unheard, it is forgotten');
+});
+await step('records tables and helpers are locked away', async () => {
+  await db.exec("set request.jwt.claim.sub = '" + U.ana + "'; set role authenticated;");
+  try {
+    await assert.rejects(db.query('select * from public.listens'), /permission denied/);
+    await assert.rejects(db.query('select * from public.saved'), /permission denied/);
+    await assert.rejects(db.query("select public.find_or_add_album('{}'::jsonb, null)"), /permission denied/);
+    await assert.rejects(db.query('select * from public.album_entries(null)'), /permission denied/);
+  } finally { await db.exec('reset role;'); }
+  await fails(U.eve, 'get_records', {}, /not in the club/);
+});
+
 const failed = results.filter((ok) => !ok).length;
 console.log(`\n${results.length - failed} passed, ${failed} failed\n`);
 process.exit(failed ? 1 : 0);

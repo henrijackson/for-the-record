@@ -416,6 +416,60 @@ b { font-weight: 600; }
 .preseason .countdown { color: var(--accent); font-size: 18px; font-weight: 600; }
 .preseason > .btn { margin-top: 8px; }
 
+/* ---------- Records ---------- */
+
+.rec-head { display: flex; align-items: flex-end; justify-content: space-between; gap: 12px; }
+.btn.sm { min-height: 38px; padding: 0 14px; font-size: 14px; }
+.btn.sm .i { width: 16px; height: 16px; }
+.rec-chips { margin: 4px 0 6px; }
+.chip-n {
+  display: inline-grid; place-items: center; min-width: 18px; height: 18px; margin-left: 6px; padding: 0 5px;
+  border-radius: 999px; background: var(--accent); color: var(--accent-ink); font-size: 11px; font-weight: 700;
+}
+.rec-more { margin: 2px 0 8px; }
+.rec-more summary {
+  display: inline-flex; align-items: center; gap: 6px; padding: 6px 0;
+  color: var(--muted); font-size: 13.5px; font-weight: 600; list-style: none; cursor: pointer;
+}
+.rec-more summary::-webkit-details-marker { display: none; }
+.rec-more summary .i-chev { width: 15px; height: 15px; }
+.rec-more[open] summary .i-chev { transform: rotate(90deg); }
+.rec-selects { display: grid; grid-template-columns: 1fr 1fr; gap: 8px 10px; margin: 4px 0 8px; }
+.field.compact { margin: 0; gap: 4px; }
+.field.compact select { min-height: 40px; padding: 8px 34px 8px 12px; font-size: 15px; background-position: right 10px center; }
+.rec-score { display: grid; justify-items: end; gap: 2px; line-height: 1.1; text-align: right; }
+.rec-score b { font-family: var(--serif); font-size: 22px; color: var(--accent); }
+.rec-score small { color: var(--faint); font-size: 11px; white-space: nowrap; }
+.rec-score.locked { color: var(--faint); }
+.rec-score.locked .i { width: 18px; height: 18px; }
+.lw-score.locked { color: var(--faint); justify-items: center; }
+.lw-score.locked .i { width: 18px; height: 18px; }
+.badge-row { display: flex; flex-wrap: wrap; gap: 6px; margin: 14px 0 0; }
+.badge-row:empty { display: none; }
+.record-sheet .btn.spotify { margin-top: 14px; }
+.locked-note {
+  display: flex; align-items: flex-start; gap: 8px; margin: 10px 0;
+  padding: 10px 12px; border: 1px dashed var(--line-strong); border-radius: 12px;
+  color: var(--muted); font-size: 13.5px; line-height: 1.45;
+}
+.locked-note .i { flex: none; width: 16px; height: 16px; margin-top: 1px; }
+.score-lock {
+  display: inline-flex; align-items: center; gap: 4px; margin-left: auto; padding: 2px 8px;
+  border: 1px dashed var(--line-strong); border-radius: 999px; color: var(--faint); font-size: 11.5px;
+}
+.score-lock .i { width: 12px; height: 12px; }
+.review .when, h3 .when { color: var(--faint); font-size: 12.5px; font-weight: 500; }
+.sub-title {
+  margin: 20px 0 2px; color: var(--muted);
+  font-size: 12px; font-weight: 700; letter-spacing: 0.1em; text-transform: uppercase;
+}
+.my-entry { display: grid; grid-template-columns: auto 1fr; gap: 14px; align-items: start; margin-top: 8px; }
+.my-score { font-family: var(--serif); font-size: 40px; font-weight: 650; line-height: 1; color: var(--accent); }
+.my-entry .review-fav { margin-top: 2px; }
+.fine.center { text-align: center; margin: 8px 0 12px; }
+.record-sheet .as-section .toggle { margin-top: 2px; }
+.record-sheet .editor { margin-top: 18px; padding-top: 16px; border-top: 1px solid var(--line); }
+
 /* ---------- Catalogue ---------- */
 
 .page-head { padding: 26px 0 16px; }
@@ -521,6 +575,9 @@ b { font-weight: 600; }
 .dialog p { margin-top: 8px; color: var(--muted); }
 .dialog-actions { display: flex; gap: 10px; margin-top: 20px; }
 .dialog-actions .btn { flex: 1; }
+.choice-list { display: grid; gap: 8px; margin-top: 18px; }
+.choice-list .btn { width: 100%; white-space: normal; text-align: center; line-height: 1.25; padding-top: 10px; padding-bottom: 10px; }
+.btn.quiet { background: none; border-color: transparent; color: var(--muted); }
 
 .toast {
   position: fixed; z-index: 70; left: 50%; bottom: calc(var(--tabbar-h) + var(--bottom) + 14px);

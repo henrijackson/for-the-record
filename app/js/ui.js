@@ -125,6 +125,37 @@ export function confirmDialog({ title, body = '', ok = 'OK', cancel = 'Cancel', 
   });
 }
 
+// A dialog with several choices (stacked buttons). Resolves the chosen value, or null.
+export function choiceDialog({ title, body = '', choices, cancel = 'Cancel' }) {
+  return new Promise((resolve) => {
+    const wrap = $('#dialog');
+    setHTML(wrap, html`
+      <div class="dialog" role="alertdialog" aria-modal="true" aria-labelledby="dlg-title">
+        <h2 id="dlg-title">${title}</h2>
+        ${body ? html`<p>${body}</p>` : ''}
+        <div class="choice-list">
+          ${choices.map((c) => html`<button type="button" class="btn ${c.kind || 'ghost'}" data-v="${c.value}">${c.label}</button>`)}
+          <button type="button" class="btn quiet" data-v="">${cancel}</button>
+        </div>
+      </div>`);
+    wrap.hidden = false;
+    const finish = (v) => {
+      wrap.hidden = true;
+      setHTML(wrap, '');
+      document.removeEventListener('keydown', onKey, true);
+      resolve(v || null);
+    };
+    const onKey = (e) => { if (e.key === 'Escape') { e.stopPropagation(); finish(null); } };
+    document.addEventListener('keydown', onKey, true);
+    wrap.onclick = (e) => {
+      const b = e.target.closest('button[data-v]');
+      if (b) finish(b.dataset.v);
+      else if (e.target === wrap) finish(null);
+    };
+    $('button[data-v]', wrap)?.focus();
+  });
+}
+
 // ---------------------------------------------------------------------------
 // Time. The server sends its clock with every state, so countdowns stay right
 // even if a phone's clock is off (and in the demo, where the clock can be moved).

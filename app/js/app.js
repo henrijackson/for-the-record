@@ -5,7 +5,7 @@ import { createBackend } from './backend.js';
 import { showGate, showJoin } from './gate.js';
 import {
   $, $$, html, raw, setHTML, toast, openSheet, closeSheet, sheetBody, sheetIsOpen, initSheet, confirmDialog,
-  syncClock, now, fmt, timeLeft, timeUntil, duration, trackTime, score1, plural, initials,
+  choiceDialog, syncClock, now, fmt, timeLeft, timeUntil, duration, trackTime, score1, plural, initials,
 } from './ui.js';
 import {
   art, isAppleArt, cleanTitle, searchAlbums, albumTracks, parseSpotify, isShortSpotifyLink, spotifyInfo,
@@ -23,6 +23,12 @@ const app = {
   poolSort: 'new',
   revealOpen: new Map(), // week id → whether its reveal is expanded under "Last week"
   tracksOpen: false,
+  records: null,       // the Records list (get_records), loaded when the tab is opened
+  rec: { filter: 'all', sort: 'recent', genre: '', decade: '', country: '' },
+  recMoreOpen: false,
+  detail: null,        // the album page that's open (get_album_detail)
+  logging: null,       // the listen or late review being written on an album page
+  weekCache: new Map(), // older weeks opened from Records, for late reviews
 };
 const isDemo = () => app.backend?.mode === 'demo';
 const me = () => app.state.me;
@@ -55,10 +61,13 @@ const I = {
 
 const TABS = [
   { id: 'week', label: 'This week', icon: I.week },
-  { id: 'catalogue', label: 'Catalogue', icon: I.catalogue },
+  { id: 'records', label: 'Records', icon: I.catalogue },
   { id: 'next', label: 'Up next', icon: I.next },
 ];
-const tabFromHash = () => (TABS.some((t) => `#${t.id}` === location.hash) ? location.hash.slice(1) : 'week');
+const tabFromHash = () => {
+  const h = location.hash.slice(1) === 'catalogue' ? 'records' : location.hash.slice(1); // the old name still works
+  return TABS.some((t) => t.id === h) ? h : 'week';
+};
 
 async function boot() {
   const recovering = /type=recovery/.test(location.hash); // arrived from a password-reset email
@@ -79,13 +88,14 @@ async function boot() {
   setInterval(tickClocks, 20_000);
   window.addEventListener('hashchange', () => {
     const tab = tabFromHash();
-    if (app.state?.joined && tab !== app.tab) { app.tab = tab; render(); }
+    if (app.state?.joined && tab !== app.tab) switchTab(tab);
   });
   document.addEventListener('visibilitychange', () => { if (!document.hidden) quietRefresh(20_000); });
   const session = await app.backend.auth.session().catch(() => null);
   if (!session) return gate('in');
   if (recovering) return gate('reset');
   await load();
+  if (app.tab === 'records' && app.state?.joined) loadRecords();
 }
 
 function gate(mode = 'in', note = '') {
@@ -147,6 +157,7 @@ async function quietRefresh(minAge) {
   app.loadedAt = Date.now();
   try {
     const next = await app.backend.rpc('get_state');
+    if (app.tab === 'records') loadRecords();
     if (JSON.stringify({ ...next, now: 0 }) === app.sig) { app.state = next; syncClock(next.now); return; }
     if (!isTyping() && !sheetIsOpen()) setState(next);
   } catch { /* try again on the next tick */ }
@@ -187,7 +198,7 @@ function render() {
     else b.removeAttribute('aria-current');
   }
   const main = $('#main');
-  setHTML(main, app.tab === 'next' ? viewNext(s) : app.tab === 'catalogue' ? viewCatalogue(s) : viewWeek(s));
+  setHTML(main, app.tab === 'next' ? viewNext(s) : app.tab === 'records' ? viewRecords(s) : viewWeek(s));
   for (const t of $$('textarea', main)) grow(t);
   applyAccent();
 }
@@ -198,6 +209,7 @@ function switchTab(tab) {
   history.replaceState(history.state, '', `#${tab}`);
   render();
   window.scrollTo(0, 0);
+  if (tab === 'records') loadRecords();
 }
 
 // Each week's page takes its color from the album cover.
@@ -225,7 +237,7 @@ const sheetTop = (title) => html`
   <div class="sheet-top ${title ? '' : 'bare'}"><h2>${title}</h2>
     <button type="button" class="icon-btn" data-close aria-label="Close">${I.close}</button></div>`;
 const weekly = (iso) => `${new Date(iso).toLocaleDateString(undefined, { weekday: 'long' })} at ${fmt.time(iso)}`;
-const findWeek = (id) => [app.state.current, app.state.previous].find((w) => w?.id === id);
+const findWeek = (id) => [app.state.current, app.state.previous, ...app.weekCache.values()].find((w) => w?.id === id);
 
 function sheet(kind, render, { live = false, label = '' } = {}) {
   const entry = { kind, render, live };
@@ -251,7 +263,9 @@ function viewWeek(s) {
     ${fresh ? html`
       <button type="button" class="banner" data-act="goto-reveal" data-week="${prev.id}">
         <span class="banner-k">The reveal is in</span>
-        <span class="banner-t">Week ${prev.id}: <b>${prev.album.title}</b> ${prev.average == null ? 'got no reviews' : html`scored <b>${score1(prev.average)}</b>`}</span>
+        <span class="banner-t">Week ${prev.id}: <b>${prev.album.title}</b> ${prev.unlocked === false
+          ? 'is out. Add your review to see the scores.'
+          : prev.average == null ? 'got no reviews' : html`scored <b>${score1(prev.average)}</b>`}</span>
         ${I.chevron}
       </button>` : ''}
     ${cur.album ? weekWithAlbum(cur, s) : weekWithout(cur, s)}
@@ -374,10 +388,13 @@ function tracklist(a) {
 }
 
 // --- The reveal ---
+// Everyone can read the reviews; scores show once you've given yours (w.unlocked).
 
 function revealCard(w) {
   const reviews = w.reviews || [];
+  const before = w.heard_before || [];
   const early = Date.parse(w.revealed_at) < Date.parse(w.ends_at);
+  const unlocked = w.unlocked !== false;
   const answered = reviews.filter((r) => r.would_relisten != null);
   const again = answered.filter((r) => r.would_relisten).length;
   const fav = topFavorite(reviews);
@@ -388,18 +405,23 @@ function revealCard(w) {
         ? `Everyone was in, so it was revealed early: ${fmt.dayTime(w.revealed_at)}.`
         : `Revealed ${fmt.dayTime(w.revealed_at)}.`}</p>
       ${reviews.length ? html`
-        <div class="avg">
-          <span class="avg-num">${score1(w.average)}</span>
-          <span class="avg-label">group score<br>from ${plural(reviews.length, 'review')}</span>
-        </div>
-        ${scoreStrip(reviews)}
+        ${unlocked ? html`
+          <div class="avg">
+            <span class="avg-num">${score1(w.average)}</span>
+            <span class="avg-label">group score<br>from ${plural(reviews.length, 'review')}</span>
+          </div>
+          ${scoreStrip(reviews)}`
+        : html`<p class="locked-note">${I.lock}<span>The scores unlock once you’ve put in your own review. Everyone’s words are below.</span></p>`}
         <ul class="facts">
           ${w.suggester ? html`<li>Suggested by <b>${w.suggester.user_id === me().user_id ? 'you' : w.suggester.name}</b></li>` : ''}
-          ${answered.length ? html`<li><b>${again} of ${answered.length}</b> would listen again</li>` : ''}
+          ${unlocked && answered.length ? html`<li><b>${again} of ${answered.length}</b> would listen again</li>` : ''}
           ${fav ? html`<li>Favorite track: <b>${fav.name}</b> (${fav.n} votes)</li>` : ''}
         </ul>
-        <div class="reviews">${reviews.map(reviewItem)}</div>`
+        <div class="reviews">${reviews.map((r) => reviewItem(r))}</div>`
       : html`<p class="muted">Nobody put a review on the record this week.</p>`}
+      ${before.length ? html`
+        <h3 class="sub-title">Heard before the club</h3>
+        <div class="reviews">${before.map((r) => reviewItem(r, { tag: 'Heard before', when: r.listened_on }))}</div>` : ''}
     </section>`;
 }
 
@@ -429,14 +451,20 @@ function scoreStrip(reviews) {
     </div>`;
 }
 
-function reviewItem(r) {
+// One review or listen. A null score means it's hidden from you for now.
+function reviewItem(r, { tag = '', when = '' } = {}) {
+  const date = when ? (/^\d{4}-\d{2}-\d{2}$/.test(when) ? fmt.date(when) : fmt.short(when)) : '';
   return html`
     <article class="review">
       <header>
         <span class="avatar sm" aria-hidden="true">${initials(r.name)}</span>
         <b>${r.user_id === me().user_id ? 'You' : r.name}</b>
+        ${date ? html`<span class="when">${date}</span>` : ''}
         ${r.is_late ? html`<span class="tag">Late</span>` : ''}
-        <span class="review-score">${score1(r.score)}</span>
+        ${tag ? html`<span class="tag">${tag}</span>` : ''}
+        ${r.score == null
+          ? html`<span class="score-lock">${I.lock}hidden</span>`
+          : html`<span class="review-score">${score1(r.score)}</span>`}
       </header>
       ${r.favorite_track ? html`<p class="review-fav">${I.note}<span>${r.favorite_track}</span></p>` : ''}
       ${r.body ? html`<p class="review-body">${r.body}</p>` : ''}
@@ -452,7 +480,9 @@ function lastWeek(w, fresh) {
       <button type="button" class="lw-row" data-act="toggle-reveal" data-week="${w.id}" aria-expanded="${String(open)}">
         ${coverImg(w.album, 'thumb', thumbUrl(w.album.cover_url))}
         <span class="lw-text"><b>${w.album.title}</b><span>${w.album.artist} · week ${w.id}</span></span>
-        <span class="lw-score"><b>${score1(w.average)}</b><small>group</small></span>
+        ${w.unlocked === false
+          ? html`<span class="lw-score locked">${I.lock}<small>locked</small></span>`
+          : html`<span class="lw-score"><b>${score1(w.average)}</b><small>group</small></span>`}
         ${I.chevron}
       </button>
       ${open ? revealCard(w) : ''}
@@ -460,16 +490,16 @@ function lastWeek(w, fresh) {
     </section>`;
 }
 
-// --- Your review ---
+// --- Your review, and your own listens ---
 // What you type is kept in this browser until it's saved, so nothing is lost if the app closes.
+// Drafts are keyed "w:<week>" for club reviews and "l:<album>" (or "l:new") for your own listens.
 
 const drafts = new Map();
-const draftKey = (weekId) => `ftr-draft:${me().user_id}:${weekId}`;
+const draftKey = (key) => `ftr-draft:${me().user_id}:${key}`;
 const round1 = (n) => Math.round(n * 10) / 10;
 
-function getDraft(w) {
-  if (drafts.has(w.id)) return drafts.get(w.id);
-  const mine = w.my_review;
+function draftFor(key, mine) {
+  if (drafts.has(key)) return drafts.get(key);
   let d = {
     score: mine?.score == null ? null : Number(mine.score),
     favorite_track: mine?.favorite_track ?? '',
@@ -478,26 +508,28 @@ function getDraft(w) {
     dirty: false,
   };
   try {
-    const saved = JSON.parse(localStorage.getItem(draftKey(w.id)) || 'null');
+    const saved = JSON.parse(localStorage.getItem(draftKey(key)) || 'null');
     if (saved && (!mine || Date.parse(saved.at) > Date.parse(mine.updated_at))) d = { ...d, ...saved.d, dirty: true };
   } catch { /* nothing saved */ }
-  drafts.set(w.id, d);
+  drafts.set(key, d);
   return d;
 }
-function touchDraft(weekId, patch) {
-  const d = { ...drafts.get(weekId), ...patch, dirty: true };
-  drafts.set(weekId, d);
+const getDraft = (w) => draftFor(`w:${w.id}`, w.my_review);
+
+function touchDraft(key, patch) {
+  const d = { ...drafts.get(key), ...patch, dirty: true };
+  drafts.set(key, d);
   try {
-    localStorage.setItem(draftKey(weekId), JSON.stringify({
+    localStorage.setItem(draftKey(key), JSON.stringify({
       at: new Date(now()).toISOString(),
       d: { score: d.score, favorite_track: d.favorite_track, would_relisten: d.would_relisten, body: d.body },
     }));
   } catch { /* storage full or blocked */ }
-  for (const st of $$(`.editor[data-week="${weekId}"] .editor-status`)) st.textContent = 'Unsaved changes';
+  for (const st of $$(`.editor[data-key="${key}"] .editor-status`)) st.textContent = 'Unsaved changes';
 }
-function clearDraft(weekId) {
-  drafts.delete(weekId);
-  try { localStorage.removeItem(draftKey(weekId)); } catch { /* fine */ }
+function clearDraft(key) {
+  drafts.delete(key);
+  try { localStorage.removeItem(draftKey(key)); } catch { /* fine */ }
 }
 
 function editorStatus(w, d) {
@@ -509,46 +541,51 @@ function editorStatus(w, d) {
     : `Draft saved ${fmt.dayTime(mine.updated_at)}`;
 }
 
+// The score, favorite track, "listen again?" and review fields, shared by club reviews and listens.
+function editorFields(d, tracks) {
+  const known = tracks.some((t) => t.name === d.favorite_track);
+  return html`
+    <div class="score">
+      <div class="score-row">
+        <button type="button" class="step" data-act="score-step" data-d="-0.1" aria-label="Lower the score by 0.1">−</button>
+        <input class="score-input" name="score" inputmode="decimal" autocomplete="off" enterkeyhint="done"
+          value="${d.score == null ? '' : score1(d.score)}" placeholder="–" aria-label="Your score, from 0.0 to 10.0">
+        <button type="button" class="step" data-act="score-step" data-d="0.1" aria-label="Raise the score by 0.1">+</button>
+      </div>
+      <input class="score-range ${d.score == null ? 'unset' : ''}" name="score_range" type="range" min="0" max="10" step="0.1"
+        value="${d.score ?? 5}" aria-label="Score slider">
+      <div class="score-scale" aria-hidden="true"><span>0</span><span>5</span><span>10</span></div>
+    </div>
+    <label class="field"><span>Favorite track</span>
+      ${tracks.length ? html`
+        <select name="favorite_track">
+          <option value="">Pick one…</option>
+          ${!known && d.favorite_track ? html`<option selected>${d.favorite_track}</option>` : ''}
+          ${tracks.map((t) => html`<option ${t.name === d.favorite_track ? 'selected' : ''}>${t.name}</option>`)}
+        </select>`
+      : html`<input name="favorite_track" maxlength="200" autocomplete="off" value="${d.favorite_track}">`}
+    </label>
+    <div class="field"><span>Would you listen to it again?</span>
+      <div class="seg" role="group" aria-label="Would you listen to it again?">
+        <button type="button" data-act="relisten" data-v="yes" aria-pressed="${String(d.would_relisten === true)}">Yes</button>
+        <button type="button" data-act="relisten" data-v="no" aria-pressed="${String(d.would_relisten === false)}">No</button>
+      </div>
+    </div>
+    <label class="field"><span>Your review</span>
+      <textarea name="body" rows="4" maxlength="5000" placeholder="What stayed with you? What didn’t land?">${d.body}</textarea>
+    </label>`;
+}
+
 function reviewEditor(w, { late = false } = {}) {
   const d = getDraft(w);
   const submitted = !!w.my_review?.submitted_at;
-  const tracks = w.album?.tracks || [];
-  const known = tracks.some((t) => t.name === d.favorite_track);
   return html`
-    <section class="card editor" data-week="${w.id}" id="editor-${w.id}">
+    <section class="card editor" data-key="w:${w.id}" data-week="${w.id}" id="editor-${w.id}">
       <div class="card-head">
         <h2>${late ? 'Add a late review' : 'Your review'}</h2>
         <span class="seal ${submitted ? 'on' : ''}">${submitted ? 'On the record' : 'Off the record'}</span>
       </div>
-      <div class="score">
-        <div class="score-row">
-          <button type="button" class="step" data-act="score-step" data-d="-0.1" aria-label="Lower the score by 0.1">−</button>
-          <input class="score-input" name="score" inputmode="decimal" autocomplete="off" enterkeyhint="done"
-            value="${d.score == null ? '' : score1(d.score)}" placeholder="–" aria-label="Your score, from 0.0 to 10.0">
-          <button type="button" class="step" data-act="score-step" data-d="0.1" aria-label="Raise the score by 0.1">+</button>
-        </div>
-        <input class="score-range ${d.score == null ? 'unset' : ''}" name="score_range" type="range" min="0" max="10" step="0.1"
-          value="${d.score ?? 5}" aria-label="Score slider">
-        <div class="score-scale" aria-hidden="true"><span>0</span><span>5</span><span>10</span></div>
-      </div>
-      <label class="field"><span>Favorite track</span>
-        ${tracks.length ? html`
-          <select name="favorite_track">
-            <option value="">Pick one…</option>
-            ${!known && d.favorite_track ? html`<option selected>${d.favorite_track}</option>` : ''}
-            ${tracks.map((t) => html`<option ${t.name === d.favorite_track ? 'selected' : ''}>${t.name}</option>`)}
-          </select>`
-        : html`<input name="favorite_track" maxlength="200" autocomplete="off" value="${d.favorite_track}">`}
-      </label>
-      <div class="field"><span>Would you listen to it again?</span>
-        <div class="seg" role="group" aria-label="Would you listen to it again?">
-          <button type="button" data-act="relisten" data-v="yes" aria-pressed="${String(d.would_relisten === true)}">Yes</button>
-          <button type="button" data-act="relisten" data-v="no" aria-pressed="${String(d.would_relisten === false)}">No</button>
-        </div>
-      </div>
-      <label class="field"><span>Your review</span>
-        <textarea name="body" rows="4" maxlength="5000" placeholder="What stayed with you? What didn’t land?">${d.body}</textarea>
-      </label>
+      ${editorFields(d, w.album?.tracks || [])}
       <p class="editor-status" aria-live="polite">${editorStatus(w, d)}</p>
       <div class="row-actions">
         ${submitted
@@ -558,10 +595,33 @@ function reviewEditor(w, { late = false } = {}) {
             <button type="button" class="btn primary" data-act="save-review" data-submit="1">${late ? 'Add it to the record' : 'Put it on the record'}</button>`}
       </div>
       <p class="fine">${late
-        ? 'The reviews are already out, so yours is added and marked late.'
+        ? 'The reviews are already out, so yours is added and marked late. It unlocks the scores for you.'
         : submitted
           ? 'You can still change it until the reveal.'
           : 'Nobody sees it until the reveal. You can still edit it after putting it on the record.'}</p>
+    </section>`;
+}
+
+// Your own listen of an album, outside the club's weekly album. app.logging says which album.
+function listenEditor(lg) {
+  const d = draftFor(lg.key, lg.existing);
+  return html`
+    <section class="card editor listen-editor" data-key="${lg.key}">
+      <div class="card-head">
+        <h2>${lg.existing ? 'Your listen' : 'Log your listen'}</h2>
+        ${lg.inPool && !lg.withdraw ? html`<span class="seal">Only you</span>` : ''}
+      </div>
+      ${editorFields(d, lg.album?.tracks || [])}
+      <p class="editor-status" aria-live="polite">${d.dirty ? 'Unsaved changes' : ''}</p>
+      <div class="row-actions">
+        ${lg.isNew ? html`<button type="button" class="btn ghost" data-act="save-later">Save for later instead</button>` : ''}
+        <button type="button" class="btn primary" data-act="save-listen">${lg.existing ? 'Save changes' : 'Log it'}</button>
+      </div>
+      <p class="fine">${lg.withdraw
+        ? 'Logging it takes it out of the pool. Everyone can read your review; your score shows once they’ve logged theirs.'
+        : lg.inPool
+          ? 'It’s waiting in the pool, so only you see this until the club plays it. You’ll be marked as having heard it.'
+          : 'Everyone can read your review. Your score shows to others once they’ve logged theirs.'}</p>
     </section>`;
 }
 
@@ -580,21 +640,21 @@ function syncScore(ed, v, setText) {
   else { range.value = String(v); range.classList.remove('unset'); }
 }
 function editorInput(ed, t) {
-  const id = Number(ed.dataset.week);
-  if (!drafts.has(id)) return;
+  const key = ed.dataset.key;
+  if (!drafts.has(key)) return;
   if (t.name === 'score') {
     const v = parseScore(t.value);
     if (v === undefined) return;
-    touchDraft(id, { score: v });
+    touchDraft(key, { score: v });
     syncScore(ed, v, false);
   } else if (t.name === 'score_range') {
     const v = round1(Number(t.value));
-    touchDraft(id, { score: v });
+    touchDraft(key, { score: v });
     syncScore(ed, v, true);
   } else if (t.name === 'favorite_track') {
-    touchDraft(id, { favorite_track: t.value });
+    touchDraft(key, { favorite_track: t.value });
   } else if (t.name === 'body') {
-    touchDraft(id, { body: t.value });
+    touchDraft(key, { body: t.value });
     grow(t);
   }
 }
@@ -604,6 +664,7 @@ async function saveReview(el) {
   const weekId = Number(ed.dataset.week);
   const w = findWeek(weekId);
   if (!w) return toast('That week is over.', 'error');
+  const key = `w:${weekId}`;
   const d = getDraft(w);
   const wasIn = !!w.my_review?.submitted_at;
   const late = !!w.revealed_at;
@@ -635,10 +696,17 @@ async function saveReview(el) {
     el.disabled = false;
     return toast(e.message, 'error');
   }
-  clearDraft(weekId);
+  clearDraft(key);
+  const fromRecords = app.sheet?.kind === 'record' && app.detail;
   const after = [next.current, next.previous].find((x) => x?.id === weekId);
-  if (late) closeSheet();
+  if (late && !fromRecords) closeSheet();
   setState(next);
+  if (fromRecords) {
+    app.logging = null;
+    loadRecords();
+    await openRecord(app.detail.id);
+    return toast('Added to the record, marked late. The scores are unlocked.');
+  }
   if (late) toast('Added to the record, marked late.');
   else if (after?.revealed_at) {
     toast('Everyone’s in. The reviews are out!');
@@ -656,24 +724,387 @@ function openLateReview(weekId) {
 }
 
 // ---------------------------------------------------------------------------
-// Catalogue (filters and sorting arrive with the first reveal)
+// Records: every album the club has listened to, club picks and everyone's own listens
 // ---------------------------------------------------------------------------
 
-function viewCatalogue(s) {
-  const firstEnd = new Date(Date.parse(s.club.first_week_starts) + 7 * 864e5).toISOString();
-  const anyRevealed = s.previous?.revealed_at || s.current?.revealed_at;
-  return html`
-    <section class="page-head"><h1>Catalogue</h1></section>
-    <section class="empty-state">
-      <div class="stack" aria-hidden="true"><span></span><span></span><span></span></div>
-      ${anyRevealed ? html`
-        <h2>The full catalogue is on its way</h2>
-        <p>It will list every album the club has finished, filtered by genre, decade and country, and sorted by the group’s score or yours. Until then, last week’s reveal is on This week.</p>`
-      : html`
-        <h2>Nothing on the record yet</h2>
-        <p>Every album the club finishes lands here after its reveal, with everyone’s scores. You’ll be able to filter by genre, decade and country, and sort by the group’s score or yours.</p>
-        <p class="fine">The first reveal is ${fmt.dayTime(firstEnd)} at the latest.</p>`}
+const REC_FILTERS = [['all', 'All'], ['club', 'Club picks'], ['mine', 'Mine'], ['notyet', 'Not heard yet'], ['saved', 'Saved']];
+const notYet = (r) => !r.unlocked && !r.sealed && r.listeners.length > 0;
+const decadeOf = (year) => (year ? `${Math.floor(year / 10) * 10}s` : '');
+const fold = (x) => String(x || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+const sameAlbum = (x, a) => (!!a.apple_id && x.apple_id === a.apple_id)
+  || (fold(x.title) === fold(cleanTitle(a.title)) && fold(x.artist) === fold(a.artist));
+const findInPool = (a) => app.state.pool.find((x) => sameAlbum(x, a));
+const findInRecords = (a) => (app.records || []).find((x) => sameAlbum(x, a));
+
+function joinNames(names) {
+  if (names.length <= 1) return names.join('');
+  if (names.length === 2) return `${names[0]} and ${names[1]}`;
+  if (names.length === 3) return `${names[0]}, ${names[1]} and ${names[2]}`;
+  return `${names[0]}, ${names[1]} and ${names.length - 2} others`;
+}
+const cap = (t) => t.charAt(0).toUpperCase() + t.slice(1);
+
+async function loadRecords() {
+  try {
+    app.records = await app.backend.rpc('get_records');
+  } catch (e) {
+    if (!app.records) app.records = [];
+    toast(e.message, 'error');
+  }
+  if (app.tab === 'records' && app.state?.joined && !isTyping()) render();
+}
+
+function recPasses(r, filter) {
+  if (filter === 'club') return r.status === 'club';
+  if (filter === 'mine') return r.unlocked;
+  if (filter === 'notyet') return notYet(r);
+  if (filter === 'saved') return r.saved;
+  return true;
+}
+
+function sortRecords(list, sort) {
+  const by = (k) => (a, b) => (b[k] == null) - (a[k] == null) || Number(b[k]) - Number(a[k]);
+  if (sort === 'group') return [...list].sort(by('average'));
+  if (sort === 'mine') return [...list].sort(by('mine'));
+  return list; // already newest first
+}
+
+function viewRecords() {
+  const all = app.records;
+  const head = html`
+    <section class="page-head rec-head">
+      <h1>Records</h1>
+      <button type="button" class="btn primary sm" data-act="log">${I.plus}Log a listen</button>
     </section>`;
+  if (!all) return html`${head}<p class="empty">Loading the records…</p>`;
+  const f = app.rec;
+  const list = sortRecords(all.filter((r) => recPasses(r, f.filter)
+    && (!f.genre || r.genre === f.genre) && (!f.decade || decadeOf(r.year) === f.decade)
+    && (!f.country || r.country === f.country)), f.sort);
+  return html`
+    ${head}
+    <div class="chip-row rec-chips" role="group" aria-label="Show">
+      ${REC_FILTERS.map(([k, label]) => {
+        const n = k === 'notyet' ? all.filter(notYet).length : k === 'saved' ? all.filter((r) => r.saved).length : 0;
+        return html`<button type="button" class="chip-btn" data-act="rec-filter" data-v="${k}" aria-pressed="${String(f.filter === k)}">${label}${n ? html`<span class="chip-n">${n}</span>` : ''}</button>`;
+      })}
+    </div>
+    ${all.length ? recFilterBar(all) : ''}
+    ${list.length ? html`<ul class="pool-list">${list.map(recordRow)}</ul>` : html`<p class="empty">${recEmpty(all)}</p>`}`;
+}
+
+function recFilterBar(all) {
+  const f = app.rec;
+  const values = (key) => [...new Set(all.map((r) => (key === 'decade' ? decadeOf(r.year) : r[key])).filter(Boolean))].sort();
+  const active = [f.genre, f.decade, f.country].filter(Boolean).length + (f.sort !== 'recent' ? 1 : 0);
+  const select = (name, label, options) => html`
+    <label class="field compact"><span>${label}</span>
+      <select name="${name}" data-rec="${name}">${options.map(([v, l]) => html`<option value="${v}" ${v === f[name] ? 'selected' : ''}>${l}</option>`)}</select></label>`;
+  return html`
+    <details class="rec-more" ${app.recMoreOpen ? 'open' : ''}>
+      <summary>Sort and filter${active ? ` · ${active}` : ''}${I.chevron}</summary>
+      <div class="rec-selects">
+        ${select('sort', 'Sort by', [['recent', 'Most recent'], ['group', 'Group score'], ['mine', 'Your score']])}
+        ${select('genre', 'Genre', [['', 'Any genre'], ...values('genre').map((v) => [v, v])])}
+        ${select('decade', 'Decade', [['', 'Any decade'], ...values('decade').map((v) => [v, v])])}
+        ${select('country', 'Country', [['', 'Anywhere'], ...values('country').map((v) => [v, v])])}
+      </div>
+      ${active ? html`<button type="button" class="link" data-act="rec-clear">Clear sorting and filters</button>` : ''}
+    </details>`;
+}
+
+function recEmpty(all) {
+  const f = app.rec;
+  if (!all.length) return 'Nothing here yet. Log an album you’ve listened to, and the club’s picks land here after each reveal.';
+  if (f.genre || f.decade || f.country) return 'Nothing matches those filters.';
+  return {
+    club: 'The club’s picks show up here after each reveal.',
+    mine: 'Albums you’ve reviewed or logged show up here.',
+    notyet: 'You’re all caught up: you’ve heard everything the others have logged.',
+    saved: 'Nothing saved yet. Open an album and tap Save for later, or save one while logging.',
+  }[f.filter] || 'Nothing here yet.';
+}
+
+function recordRow(r) {
+  const meId = me().user_id;
+  const others = r.listeners.filter((l) => l.user_id !== meId).map((l) => l.name);
+  const names = r.listeners.map((l) => (l.user_id === meId ? 'you' : l.name));
+  let sub;
+  if (r.status === 'club') {
+    sub = html`<span class="badge mine">Club · week ${r.week}</span>`;
+  } else if (r.status === 'pool') {
+    sub = r.unlocked ? 'In the pool · only you see your review' : `In the pool · ${joinNames(others)} heard it`;
+  } else if (!r.listeners.length) {
+    sub = 'Saved for later';
+  } else {
+    sub = cap(joinNames(names));
+  }
+  let right = '';
+  if (r.status === 'pool' && r.unlocked) right = html`<span class="rec-score"><b>${score1(r.mine)}</b><small>only you</small></span>`;
+  else if (r.sealed) right = html`<span class="rec-score locked">${I.lock}<small>sealed</small></span>`;
+  else if (!r.unlocked && r.listeners.length) right = html`<span class="rec-score locked">${I.lock}<small>listen to see</small></span>`;
+  else if (r.unlocked && r.status === 'club') right = html`<span class="rec-score"><b>${score1(r.average)}</b><small>group · you ${score1(r.mine)}</small></span>`;
+  else if (r.unlocked) {
+    right = html`<span class="rec-score"><b>${score1(r.mine)}</b><small>${r.listeners.length > 1 ? `yours · avg ${score1(r.average)}` : 'yours'}</small></span>`;
+  }
+  return html`<li>
+    <button type="button" class="pool-row rec-row" data-act="record" data-id="${r.id}">
+      ${coverImg(r, 'thumb', thumbUrl(r.cover_url))}
+      <span class="pr-text"><b>${r.title}</b><span>${r.artist}</span><span class="pr-meta">${sub}</span></span>
+      ${right}
+    </button></li>`;
+}
+
+// --- One album's page ---
+
+async function openRecord(id) {
+  if (!(sheetIsOpen() && app.sheet?.kind === 'record')) {
+    sheet('record', () => html`${sheetTop('')}<p class="empty">Loading…</p>`, { label: 'Album' });
+  }
+  let d;
+  try {
+    d = await app.backend.rpc('get_album_detail', { p_album: id });
+  } catch (e) {
+    closeSheet();
+    return toast(e.message, 'error');
+  }
+  app.detail = d;
+  if (app.logging && app.logging.albumId !== d.id && app.logging.key !== `w:${d.week?.id}`) app.logging = null;
+  sheet('record', () => recordSheet(app.detail), { label: d.title });
+  for (const t of $$('textarea', sheetBody())) grow(t);
+}
+function refreshRecordSheet() {
+  if (app.sheet?.kind !== 'record' || !sheetIsOpen() || !app.detail) return;
+  setHTML(sheetBody(), recordSheet(app.detail));
+  for (const t of $$('textarea', sheetBody())) grow(t);
+}
+
+function recordSheet(d) {
+  const club = d.status === 'club';
+  return html`
+    <div class="album-sheet record-sheet">
+      ${sheetTop('')}
+      <div class="as-head">
+        ${coverImg(d, 'as-cover', d.cover_url, false)}
+        <div><h2 class="album-title sm">${d.title}</h2><p class="album-artist">${d.artist}</p>${albumMeta(d)}</div>
+      </div>
+      <div class="badge-row">
+        ${club ? html`<span class="badge mine">Club pick · week ${d.week.id}</span>` : ''}
+        ${club && d.week.suggester ? html`<span class="badge plain">Suggested by ${d.week.suggester.user_id === me().user_id ? 'you' : d.week.suggester.name}</span>` : ''}
+        ${d.status === 'pool' ? html`<span class="badge">In the pool</span>` : ''}
+      </div>
+      <a class="btn spotify block" href="${spotifyLink(d)}" target="_blank" rel="noopener">${I.play}${d.spotify_url ? 'Open on Spotify' : 'Find it on Spotify'}</a>
+      ${club ? clubPart(d) : listenPart(d)}
+      ${othersPart(d)}
+    </div>`;
+}
+
+function myEntry(m) {
+  return html`
+    <div class="my-entry">
+      <span class="my-score">${score1(m.score)}</span>
+      <div>
+        ${m.favorite_track ? html`<p class="review-fav">${I.note}<span>${m.favorite_track}</span></p>` : ''}
+        ${m.body ? html`<p class="review-body">${m.body}</p>` : ''}
+        ${m.would_relisten != null ? html`<p class="review-again">${m.would_relisten ? 'Would listen again' : 'Wouldn’t listen again'}</p>` : ''}
+      </div>
+    </div>`;
+}
+
+function weekFromDetail(d) {
+  const w = {
+    id: d.week.id, starts_at: d.week.starts_at, ends_at: d.week.ends_at, revealed_at: d.week.revealed_at,
+    album: { title: d.title, tracks: d.tracks || [] }, my_review: d.week.my_review, progress: [],
+  };
+  app.weekCache.set(w.id, w);
+  return w;
+}
+
+function clubPart(d) {
+  const w = d.week;
+  if (!w.revealed_at) {
+    return html`<div class="as-section"><p class="fine">This is the club’s album this week. Review it on This week.</p>
+      <button type="button" class="btn ghost" data-act="tab" data-tab="week">Go to This week</button></div>`;
+  }
+  if (w.my_review?.submitted_at) {
+    return html`<div class="as-section"><h3>Your review${w.my_review.is_late ? ' (late)' : ''}</h3>${myEntry(w.my_review)}
+      ${w.average != null ? html`<p class="fine">Group score <b>${score1(w.average)}</b>.</p>` : ''}</div>`;
+  }
+  if (app.logging?.key === `w:${w.id}`) return reviewEditor(weekFromDetail(d), { late: true });
+  return html`<div class="as-section"><h3>You haven’t reviewed this one</h3>
+    <p class="fine">Add a late review to see everyone’s scores. It’s marked late.</p>
+    <button type="button" class="btn primary" data-act="rec-late">Add your review</button></div>`;
+}
+
+function listenPart(d) {
+  if (app.logging && app.logging.albumId === d.id) return listenEditor(app.logging);
+  if (d.my_listen) {
+    return html`<div class="as-section"><h3>Your listen <span class="when">${fmt.date(d.my_listen.listened_on)}</span></h3>${myEntry(d.my_listen)}
+      ${d.status === 'pool' ? html`<p class="locked-note">${I.lock}<span>Only you see this until the club plays it.</span></p>` : ''}
+      <div class="row-actions">
+        <button type="button" class="btn ghost" data-act="rec-edit">Edit</button>
+        <button type="button" class="btn danger-ghost" data-act="rec-delete">Delete</button>
+      </div></div>`;
+  }
+  return html`<div class="as-section">
+    <button type="button" class="btn primary block" data-act="rec-log">I’ve listened: log it</button>
+    <p class="fine center">${(d.entries || []).length ? 'Give your score first. Theirs show up after.' : 'Everyone can read your review; your score shows once they’ve logged theirs.'}</p>
+    ${d.status !== 'pool' ? html`<button type="button" class="toggle" data-act="rec-save" aria-pressed="${String(!!d.saved)}">${d.saved ? html`${I.check}Saved for later` : 'Save for later'}</button>` : ''}
+  </div>`;
+}
+
+function othersPart(d) {
+  if (d.sealed) {
+    const names = d.heard_by || [];
+    if (!names.length) return '';
+    return html`<div class="as-section"><p class="locked-note">${I.lock}<span>${joinNames(names)} ${names.length === 1 ? 'has' : 'have'} heard it.
+      ${d.status === 'club' ? 'Their reviews come out with this week’s reveal.' : 'Their reviews stay sealed until the club plays it.'}</span></p></div>`;
+  }
+  const entries = d.entries || [];
+  if (!entries.length) {
+    return d.status === 'club' ? '' : html`<div class="as-section"><p class="fine">Nobody else has logged this one yet.</p></div>`;
+  }
+  return html`<div class="as-section">
+    <h3>${d.status === 'club' ? 'The club’s reviews' : 'Everyone else'}</h3>
+    ${d.unlocked ? '' : html`<p class="locked-note">${I.lock}<span>Scores show once you’ve given yours.</span></p>`}
+    <div class="reviews">${entries.map((e) => reviewItem(e, {
+      tag: e.heard_before ? 'Heard before' : '',
+      when: e.kind === 'listen' ? e.listened_on : '',
+    }))}</div>
+  </div>`;
+}
+
+// --- Logging a listen: search, then the pool check, then the form ---
+
+function openLog() {
+  Object.assign(sug, { q: '', results: [], picked: null, mode: 'log' });
+  app.logging = null;
+  sheet('log', logSearch, { label: 'Log a listen' });
+  setTimeout(() => $('.suggest input[name=q]')?.focus(), 260);
+}
+
+function logSearch() {
+  return html`
+    <div class="suggest">
+      ${sheetTop('Log a listen')}
+      <p class="fine">What did you listen to? Everyone can read your review; your score shows once they’ve logged theirs.</p>
+      <label class="searchbox">${I.search}<input type="search" name="q" value="${sug.q}" placeholder="Artist and album, e.g. remi wolf mud"
+        autocomplete="off" autocapitalize="none" spellcheck="false" enterkeyhint="search" aria-label="Search Apple’s music catalog"></label>
+      <div class="results" aria-live="polite">${resultsList()}</div>
+    </div>`;
+}
+
+async function pickForLog(a) {
+  const known = findInRecords(a);
+  if (known && (known.status === 'club' || known.unlocked)) return openRecord(known.id);
+  const pool = findInPool(a);
+  if (pool) return poolCheck(pool);
+  if (known) {
+    await openRecord(known.id);
+    return startListen(app.detail);
+  }
+  const box = $('.suggest .results');
+  if (box) setHTML(box, html`<p class="fine">Getting the tracklist…</p>`);
+  const t = await albumTracks(a.apple_id).catch(() => ({ tracks: [], track_count: null, duration_ms: null }));
+  const payload = {
+    title: cleanTitle(a.title) || a.title, artist: a.artist, year: a.year, genre: a.genre, cover_url: a.cover_url,
+    apple_id: a.apple_id, track_count: t.track_count || a.track_count, duration_ms: t.duration_ms, tracks: t.tracks || [],
+  };
+  app.logging = {
+    key: 'l:new', isNew: true, payload, album: payload, existing: null, inPool: false, withdraw: false,
+    spotify: app.state.spotify ? findOnSpotify(rpc, payload).catch(() => null) : null,
+  };
+  sheet('log', newListenSheet, { label: 'Log a listen' });
+}
+
+function newListenSheet() {
+  const lg = app.logging;
+  if (!lg) return '';
+  return html`
+    <div class="album-sheet">
+      ${sheetTop('')}
+      <div class="as-head">
+        ${coverImg(lg.album, 'as-cover', lg.album.cover_url, false)}
+        <div><h2 class="album-title sm">${lg.album.title}</h2><p class="album-artist">${lg.album.artist}</p>${albumMeta(lg.album)}</div>
+      </div>
+      ${listenEditor(lg)}
+    </div>`;
+}
+
+function startListen(d, { withdraw = false } = {}) {
+  app.logging = {
+    key: `l:${d.id}`, albumId: d.id, album: d, existing: d.my_listen, inPool: d.status === 'pool', withdraw, isNew: false,
+  };
+  refreshRecordSheet();
+}
+
+// Guardrail 1: an album waiting in the pool. Bring the club along, take it out if it's yours, or log it anyway.
+async function poolCheck(pool) {
+  const s = app.state;
+  const myLock = s.pool.find((x) => x.locked_by_me);
+  const free = s.upcoming.filter((w) => !w.locked && !w.paused);
+  const choices = [];
+  if (!pool.locked_by_me && free.length) {
+    choices.push({ value: 'lock', kind: 'primary', label: myLock ? `Move my lock to it (week ${free[0].week})` : `Lock it in for week ${free[0].week}` });
+  }
+  if (pool.mine) choices.push({ value: 'withdraw', label: 'Take it out of the pool and log it' });
+  choices.push({ value: 'anyway', label: 'Log it anyway' });
+  const choice = await choiceDialog({
+    title: 'It’s waiting in the club’s pool',
+    body: html`If you listen now, you’ll hear it before the club does, so you could bring the club along instead.
+      ${pool.locked_by_me ? html`<br><br>It’s already your lock for week ${pool.locked_week}.` : ''}
+      <br><br>If you log it anyway, you’re marked as having heard it, and only you see your review until the club plays it.`,
+    choices,
+  });
+  if (!choice) return;
+  if (choice === 'lock') {
+    try {
+      if (myLock) await app.backend.rpc('cancel_lock');
+      const next = await app.backend.rpc('lock_album', { p_album: pool.id, p_starts_on: free[0].starts_on });
+      setState(next);
+      closeSheet();
+      toast(`Locked in for week ${free[0].week}. The club listens with you.`);
+    } catch (e) {
+      toast(e.message, 'error');
+    }
+    return;
+  }
+  await openRecord(pool.id);
+  startListen(app.detail, { withdraw: choice === 'withdraw' });
+}
+
+async function saveListen(el) {
+  const lg = app.logging;
+  if (!lg) return;
+  const d = drafts.get(lg.key);
+  if (d?.score == null) {
+    toast('Add a score first.', 'error');
+    $('.listen-editor .score-input')?.focus();
+    return;
+  }
+  el.disabled = true;
+  if (lg.isNew && lg.spotify) {
+    const m = await Promise.race([lg.spotify, new Promise((r) => setTimeout(r, 3000))]);
+    if (m?.confident) lg.payload.spotify_id = m.id;
+  }
+  let res;
+  try {
+    res = await app.backend.rpc('log_listen', {
+      p_album: lg.albumId || null, p: lg.albumId ? null : lg.payload,
+      p_score: d.score, p_favorite_track: d.favorite_track || '', p_would_relisten: d.would_relisten,
+      p_body: d.body || '', p_withdraw: !!lg.withdraw,
+    });
+  } catch (e) {
+    el.disabled = false;
+    return toast(e.message, 'error');
+  }
+  clearDraft(lg.key);
+  app.records = res.records;
+  app.logging = null;
+  if (lg.inPool || lg.withdraw) load(); // the pool changed: a heard label, or an album taken out
+  await openRecord(res.album_id);
+  if (app.tab === 'records') render();
+  toast(lg.existing ? 'Saved.' : lg.inPool && !lg.withdraw ? 'Logged. Only you see it until the club plays it.' : 'Logged.');
 }
 
 // ---------------------------------------------------------------------------
@@ -974,7 +1405,7 @@ async function submitEdit(form) {
 const sug = { q: '', results: [], picked: null, timer: 0, ctrl: null, spTimer: 0, spotify: null, tracks: null };
 
 function openSuggest() {
-  Object.assign(sug, { q: '', results: [], picked: null, spotify: null, tracks: null });
+  Object.assign(sug, { q: '', results: [], picked: null, spotify: null, tracks: null, mode: 'suggest' });
   sheet('suggest', suggestSearch, { label: 'Suggest an album' });
   setTimeout(() => $('.suggest input[name=q]')?.focus(), 260);
 }
@@ -991,16 +1422,22 @@ function suggestSearch() {
     </div>`;
 }
 
+// Search results. Suggesting skips albums already in the pool; logging allows them (with a check).
 function resultsList() {
   if (!sug.results.length) return '';
+  const logging = sug.mode === 'log';
   return html`<ul class="pool-list">${sug.results.map((a, i) => {
-    const inPool = app.state.pool.some((x) => x.apple_id === a.apple_id);
+    const inPool = !!findInPool(a);
+    const known = logging ? findInRecords(a) : null;
+    const badge = known?.status === 'club' ? `Club · week ${known.week}`
+      : known?.unlocked ? 'Logged'
+        : inPool ? 'In the pool' : '';
     return html`<li>
-      <button type="button" class="pool-row" data-act="suggest-pick" data-i="${i}" ${inPool ? 'disabled' : ''}>
+      <button type="button" class="pool-row" data-act="${logging ? 'log-pick' : 'suggest-pick'}" data-i="${i}" ${!logging && inPool ? 'disabled' : ''}>
         <img class="thumb" src="${a.thumb}" alt="" loading="lazy" decoding="async">
         <span class="pr-text"><b>${a.title}</b><span>${a.artist}</span>
           <span class="pr-meta">${[a.year, a.kind === 1 ? 'EP' : '', a.track_count && plural(a.track_count, 'track')].filter(Boolean).join(' · ')}</span></span>
-        ${inPool ? html`<span class="badge">In the pool</span>` : I.chevron}
+        ${badge ? html`<span class="badge">${badge}</span>` : I.chevron}
       </button></li>`;
   })}</ul>`;
 }
@@ -1178,6 +1615,8 @@ function rulesSheet() {
     ['How is the album chosen?', html`
       <p>By lottery, from the pool in <b>Up next</b>. To keep things varied, the draw avoids last week’s suggester and
       last week’s genre whenever there’s something else to pick.</p>
+      <p>The lottery favors fresh ears: every member who has already heard an album lowers its odds, and once most of
+      the club has heard one, it only comes up when nothing else is left.</p>
       <p>A locked album beats the lottery (next question).</p>`],
     ['Can I make sure an album comes up?', html`
       <p>Yes: lock it in. Open any album in <b>Up next</b> and choose a week. Everyone gets one lock at a time, and you
@@ -1192,7 +1631,21 @@ function rulesSheet() {
       <p>Not until that album’s reveal. Until then only you can see it’s yours, and you can edit its details while it
       waits in the pool.</p>`],
     ['What if I’ve heard an album before?', html`
-      <p>Open it in <b>Up next</b> and tap <b>I’ve heard it</b>. It stays in the draw: the label just lets everyone know.</p>`],
+      <p>Open it in <b>Up next</b> and tap <b>I’ve heard it</b>. It stays in the draw, with lower odds: the label lets
+      everyone know.</p>`],
+    ['What’s in Records?', html`
+      <p>Every album anyone in the club has listened to: the club’s weekly picks, and everyone’s own listens. Filter by
+      <b>Club picks</b>, <b>Mine</b> (everything you’ve heard), <b>Not heard yet</b> (what others have logged that you
+      haven’t), and <b>Saved</b> (albums you’re keeping for later). Tap any album to see everyone’s reviews.</p>`],
+    ['Can I log albums I listen to on my own?', html`
+      <p>Yes: in <b>Records</b>, tap <b>Log a listen</b>, find the album, and score and review it just like a club week.
+      Everyone can read what you wrote.</p>
+      <p>If it’s an album waiting in the pool, the app checks first. You can lock it in so the club listens with you,
+      take it out of the pool if you suggested it, or log it anyway. Then you’re marked as having heard it, and only
+      you see your review until the club plays it.</p>`],
+    ['Why are some scores hidden?', html`
+      <p>You see an album’s scores once you’ve given yours: a review on the record for a club week, or your own logged
+      listen. Written reviews are always there to read, to tempt you. That way nobody’s number sways yours.</p>`],
     ['How do reviews work?', html`
       <ul><li>Score it from 0.0 to 10.0.</li><li>Pick a favorite track, and say whether you’d listen again.</li>
       <li>Write as much or as little as you like.</li></ul>
@@ -1203,8 +1656,9 @@ function rulesSheet() {
       whichever comes first. The reveal shows every score and review, the group score, and who suggested the album.
       After that, reviews can’t be changed.</p>`],
     ['What if I miss a week?', html`
-      <p>No harm done. You can still add a late review for last week’s album, under <b>Last week</b> on
-      <b>This week</b>. It’s marked late and counts toward the group score.</p>
+      <p>No harm done. You can still add a late review: for last week’s album under <b>Last week</b> on
+      <b>This week</b>, or for any earlier pick from its page in <b>Records</b>. It’s marked late and counts toward the
+      group score. You can read everyone’s reviews meanwhile, but their scores stay hidden until you’ve added yours.</p>
       <p>The early reveal waits for everyone, so a week you’re behind on is revealed at the deadline instead.</p>`],
     ['What does the admin do?', html`
       <p>${adminIs} can redraw this week’s album (only until someone puts a review on the record), take a week off
@@ -1213,9 +1667,13 @@ function rulesSheet() {
     ['What if the pool runs out?', html`
       <p>Then that week starts without an album. Add a few suggestions, and the admin can draw one for the week.</p>`],
     ['Who sees what?', html`
-      <ul><li><b>Your drafts:</b> only you.</li><li><b>Your review:</b> everyone, after the reveal.</li>
+      <ul><li><b>Your drafts:</b> only you.</li>
+      <li><b>Your club review:</b> everyone, after the reveal. Your score only to people who’ve given theirs.</li>
+      <li><b>Your own listens:</b> everyone can read them; your score shows once they’ve logged theirs. A listen of an
+      album in the pool: only you, until the club plays it.</li>
       <li><b>Who suggested an album:</b> everyone, after its reveal.</li>
       <li><b>Your lock:</b> only you. Others see that the week is taken.</li>
+      <li><b>Your saved albums:</b> only you.</li>
       <li><b>“I’ve heard it” labels:</b> everyone.</li></ul>`],
   ];
   return html`
@@ -1360,6 +1818,7 @@ async function demoStep(fn, message) {
   try {
     const said = await fn();
     await load();
+    if (app.tab === 'records' || app.records) await loadRecords();
     if (sheetIsOpen() && app.sheet?.kind === 'demo') setHTML(sheetBody(), demoSheet());
     const text = typeof message === 'function' ? message(said) : message;
     if (text) toast(text);
@@ -1395,23 +1854,97 @@ const ACTIONS = {
 
   'score-step': (el) => {
     const ed = el.closest('.editor');
-    const id = Number(ed.dataset.week);
-    const d = drafts.get(id);
+    const key = ed.dataset.key;
+    const d = drafts.get(key);
     if (!d) return;
     const v = d.score == null ? 5 : Math.min(10, Math.max(0, round1(d.score + Number(el.dataset.d))));
-    touchDraft(id, { score: v });
+    touchDraft(key, { score: v });
     syncScore(ed, v, true);
   },
   relisten: (el) => {
     const ed = el.closest('.editor');
-    const id = Number(ed.dataset.week);
-    if (!drafts.has(id)) return;
+    const key = ed.dataset.key;
+    if (!drafts.has(key)) return;
     const v = el.dataset.v === 'yes';
-    const next = drafts.get(id).would_relisten === v ? null : v;
-    touchDraft(id, { would_relisten: next });
+    const next = drafts.get(key).would_relisten === v ? null : v;
+    touchDraft(key, { would_relisten: next });
     for (const b of $$('[data-act=relisten]', ed)) b.setAttribute('aria-pressed', String(next !== null && next === (b.dataset.v === 'yes')));
   },
   'save-review': (el) => saveReview(el),
+
+  // Records
+  log: () => openLog(),
+  'log-pick': (el) => { const a = sug.results[Number(el.dataset.i)]; if (a) pickForLog(a); },
+  record: (el) => openRecord(el.dataset.id),
+  'rec-filter': (el) => { app.rec.filter = el.dataset.v; render(); },
+  'rec-clear': () => { Object.assign(app.rec, { sort: 'recent', genre: '', decade: '', country: '' }); render(); },
+  'rec-log': () => {
+    const d = app.detail;
+    if (!d) return;
+    const pool = d.status === 'pool' && app.state.pool.find((x) => x.id === d.id);
+    if (pool) return poolCheck(pool);
+    startListen(d);
+  },
+  'rec-edit': () => { if (app.detail) startListen(app.detail); },
+  'rec-late': () => {
+    const d = app.detail;
+    if (!d?.week) return;
+    weekFromDetail(d);
+    app.logging = { key: `w:${d.week.id}` };
+    refreshRecordSheet();
+  },
+  'rec-delete': async (el) => {
+    const d = app.detail;
+    if (!d) return;
+    const ok = await confirmDialog({ title: 'Delete your listen?', body: `Your score and review of ${d.title} will be gone.`, ok: 'Delete', danger: true });
+    if (!ok) return;
+    el.disabled = true;
+    try {
+      app.records = await app.backend.rpc('delete_listen', { p_album: d.id });
+    } catch (e) {
+      el.disabled = false;
+      return toast(e.message, 'error');
+    }
+    clearDraft(`l:${d.id}`);
+    if (app.records.some((r) => r.id === d.id)) await openRecord(d.id);
+    else closeSheet();
+    if (app.tab === 'records') render();
+    toast('Deleted.');
+  },
+  'rec-save': async (el) => {
+    const d = app.detail;
+    if (!d) return;
+    el.disabled = true;
+    try {
+      const res = await app.backend.rpc('set_saved', { p_album: d.id, p: null, p_saved: !d.saved });
+      app.records = res.records;
+      d.saved = !d.saved;
+    } catch (e) {
+      el.disabled = false;
+      return toast(e.message, 'error');
+    }
+    refreshRecordSheet();
+    if (app.tab === 'records') render();
+    toast(d.saved ? 'Saved for later.' : 'Taken off your saved list.');
+  },
+  'save-later': async (el) => {
+    const lg = app.logging;
+    if (!lg?.payload) return;
+    el.disabled = true;
+    try {
+      const res = await app.backend.rpc('set_saved', { p_album: null, p: lg.payload, p_saved: true });
+      app.records = res.records;
+    } catch (e) {
+      el.disabled = false;
+      return toast(e.message, 'error');
+    }
+    clearDraft(lg.key);
+    app.logging = null;
+    closeSheet();
+    if (app.tab === 'records') render();
+    toast('Saved for later. It’s under Saved in Records.');
+  },
+  'save-listen': (el) => saveListen(el),
 
   heard: async (el) => {
     const a = app.state.pool.find((x) => x.id === el.dataset.id);
@@ -1510,8 +2043,11 @@ const ACTIONS = {
     dm.setUser(el.dataset.id);
     drafts.clear();
     app.revealOpen.clear();
+    app.records = null;
+    app.weekCache.clear();
     closeSheet();
     await load();
+    if (app.tab === 'records') loadRecords();
     toast(`You’re now ${dm.people.find((p) => p.id === el.dataset.id)?.name}.`);
   },
   'demo-advance': (el) => demoStep(() => app.backend.demo.advance(Number(el.dataset.ms))),
@@ -1576,10 +2112,11 @@ function bindEvents() {
   });
   document.addEventListener('change', (e) => {
     const t = e.target;
+    if (t.dataset?.rec) { app.rec[t.dataset.rec] = t.value; render(); return; } // Records sort and filters
     const ed = t.closest('.editor');
     if (!ed) return;
     if (t.name === 'score') {
-      const d = drafts.get(Number(ed.dataset.week));
+      const d = drafts.get(ed.dataset.key);
       t.value = d?.score == null ? '' : score1(d.score);
     } else if (t.name === 'favorite_track') {
       editorInput(ed, t);
@@ -1601,6 +2138,7 @@ function bindEvents() {
   // Keep the tracklist open or closed across refreshes.
   document.addEventListener('toggle', (e) => {
     if (e.target.matches?.('details.tracks')) app.tracksOpen = e.target.open;
+    if (e.target.matches?.('details.rec-more')) app.recMoreOpen = e.target.open;
   }, true);
 }
 
