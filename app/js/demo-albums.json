@@ -1,0 +1,892 @@
+[
+ {
+  "by": "Theo",
+  "title": "Kid A",
+  "artist": "Radiohead",
+  "year": 2000,
+  "genre": "Alternative",
+  "country": "United Kingdom",
+  "language": "English",
+  "cover_url": "https://is1-ssl.mzstatic.com/image/thumb/Music122/v4/bd/8e/13/bd8e1358-b367-a689-cb84-cebd0b067dc4/634904078263.png/600x600bb.jpg",
+  "apple_id": 1097862870,
+  "track_count": 11,
+  "duration_ms": 2831604,
+  "tracks": [
+   {
+    "n": 1,
+    "disc": 1,
+    "name": "Everything In Its Right Place",
+    "ms": 251427
+   },
+   {
+    "n": 2,
+    "disc": 1,
+    "name": "Kid A",
+    "ms": 284507
+   },
+   {
+    "n": 3,
+    "disc": 1,
+    "name": "The National Anthem",
+    "ms": 351693
+   },
+   {
+    "n": 4,
+    "disc": 1,
+    "name": "How to Disappear Completely",
+    "ms": 356333
+   },
+   {
+    "n": 5,
+    "disc": 1,
+    "name": "Treefingers",
+    "ms": 222600
+   },
+   {
+    "n": 6,
+    "disc": 1,
+    "name": "Optimistic",
+    "ms": 315973
+   },
+   {
+    "n": 7,
+    "disc": 1,
+    "name": "In Limbo",
+    "ms": 211000
+   },
+   {
+    "n": 8,
+    "disc": 1,
+    "name": "Idioteque",
+    "ms": 309093
+   },
+   {
+    "n": 9,
+    "disc": 1,
+    "name": "Morning Bell",
+    "ms": 275800
+   },
+   {
+    "n": 10,
+    "disc": 1,
+    "name": "Motion Picture Soundtrack",
+    "ms": 200483
+   },
+   {
+    "n": 11,
+    "disc": 1,
+    "name": "Untitled",
+    "ms": 52695
+   }
+  ],
+  "pitch": "The sound of a band deleting itself and starting over."
+ },
+ {
+  "by": "Maya",
+  "title": "Buena Vista Social Club",
+  "artist": "Buena Vista Social Club",
+  "year": 1997,
+  "genre": "Worldwide",
+  "country": "Cuba",
+  "language": "Spanish",
+  "cover_url": "https://is1-ssl.mzstatic.com/image/thumb/Music116/v4/5a/93/8b/5a938b3e-a74d-9c8b-dcf1-c9c1f83498da/4050538455618.jpg/600x600bb.jpg",
+  "apple_id": 1716598034,
+  "track_count": 14,
+  "duration_ms": 3606226,
+  "tracks": [
+   {
+    "n": 1,
+    "disc": 1,
+    "name": "Chan Chan",
+    "ms": 258693
+   },
+   {
+    "n": 2,
+    "disc": 1,
+    "name": "De Camino a la Vereda",
+    "ms": 303973
+   },
+   {
+    "n": 3,
+    "disc": 1,
+    "name": "El Cuarto de Tula",
+    "ms": 445427
+   },
+   {
+    "n": 4,
+    "disc": 1,
+    "name": "Pueblo Nuevo",
+    "ms": 366706
+   },
+   {
+    "n": 5,
+    "disc": 1,
+    "name": "Dos Gardenias",
+    "ms": 184027
+   },
+   {
+    "n": 6,
+    "disc": 1,
+    "name": "¿Y Tú Qué Has Hecho?",
+    "ms": 195467
+   },
+   {
+    "n": 7,
+    "disc": 1,
+    "name": "Veinte Años",
+    "ms": 211773
+   },
+   {
+    "n": 8,
+    "disc": 1,
+    "name": "El Carretero",
+    "ms": 210133
+   },
+   {
+    "n": 9,
+    "disc": 1,
+    "name": "Candela",
+    "ms": 329200
+   },
+   {
+    "n": 10,
+    "disc": 1,
+    "name": "Amor de Loca Juventud",
+    "ms": 203027
+   },
+   {
+    "n": 11,
+    "disc": 1,
+    "name": "Orgullecida",
+    "ms": 199307
+   },
+   {
+    "n": 12,
+    "disc": 1,
+    "name": "Murmullo",
+    "ms": 231333
+   },
+   {
+    "n": 13,
+    "disc": 1,
+    "name": "Buena Vista Social Club",
+    "ms": 292867
+   },
+   {
+    "n": 14,
+    "disc": 1,
+    "name": "La Bayamesa",
+    "ms": 174293
+   }
+  ],
+  "pitch": "Old masters, one room, no rush."
+ },
+ {
+  "by": "Sam",
+  "title": "Zombie",
+  "artist": "Fela Kuti",
+  "year": 1977,
+  "genre": "Afro-Beat",
+  "country": "Nigeria",
+  "language": "English",
+  "cover_url": "https://is1-ssl.mzstatic.com/image/thumb/Music211/v4/6b/aa/9b/6baa9b5e-d508-63ac-7327-e29043205984/720841206194_Cover.jpg/600x600bb.jpg",
+  "apple_id": 559710299,
+  "track_count": 4,
+  "duration_ms": 3215733,
+  "tracks": [
+   {
+    "n": 1,
+    "disc": 1,
+    "name": "Zombie",
+    "ms": 745653
+   },
+   {
+    "n": 2,
+    "disc": 1,
+    "name": "Mr. Follow Follow",
+    "ms": 777653
+   },
+   {
+    "n": 3,
+    "disc": 1,
+    "name": "Observation Is No Crime",
+    "ms": 805507
+   },
+   {
+    "n": 4,
+    "disc": 1,
+    "name": "Mistake (Live At the Berlin Jazz Festival in 1978)",
+    "ms": 886920
+   }
+  ],
+  "pitch": "Four tracks, all of them about twelve minutes too short."
+ },
+ {
+  "by": "Henri",
+  "title": "To Pimp a Butterfly",
+  "artist": "Kendrick Lamar",
+  "year": 2015,
+  "genre": "Hip-Hop/Rap",
+  "country": "United States",
+  "language": "English",
+  "cover_url": "https://is1-ssl.mzstatic.com/image/thumb/Music112/v4/b5/a6/91/b5a69171-5232-3d5b-9c15-8963802f83dd/15UMGIM15814.rgb.jpg/600x600bb.jpg",
+  "apple_id": 1440871877,
+  "track_count": 16,
+  "duration_ms": 4739597,
+  "tracks": [
+   {
+    "n": 1,
+    "disc": 1,
+    "name": "Wesley's Theory (feat. George Clinton & Thundercat)",
+    "ms": 287345
+   },
+   {
+    "n": 2,
+    "disc": 1,
+    "name": "For Free? (Interlude)",
+    "ms": 130899
+   },
+   {
+    "n": 3,
+    "disc": 1,
+    "name": "King Kunta",
+    "ms": 234690
+   },
+   {
+    "n": 4,
+    "disc": 1,
+    "name": "Institutionalized (feat. Bilal, Anna Wise & Snoop Dogg)",
+    "ms": 271774
+   },
+   {
+    "n": 5,
+    "disc": 1,
+    "name": "These Walls (feat. Bilal, Anna Wise & Thundercat)",
+    "ms": 300976
+   },
+   {
+    "n": 6,
+    "disc": 1,
+    "name": "u",
+    "ms": 268482
+   },
+   {
+    "n": 7,
+    "disc": 1,
+    "name": "Alright",
+    "ms": 219337
+   },
+   {
+    "n": 8,
+    "disc": 1,
+    "name": "For Sale? (Interlude)",
+    "ms": 291721
+   },
+   {
+    "n": 9,
+    "disc": 1,
+    "name": "Momma",
+    "ms": 283117
+   },
+   {
+    "n": 10,
+    "disc": 1,
+    "name": "Hood Politics",
+    "ms": 292529
+   },
+   {
+    "n": 11,
+    "disc": 1,
+    "name": "How Much a Dollar Cost (feat. James Fauntleroy & Ronald Isley)",
+    "ms": 261742
+   },
+   {
+    "n": 12,
+    "disc": 1,
+    "name": "Complexion (A Zulu Love) [feat. Rapsody]",
+    "ms": 263353
+   },
+   {
+    "n": 13,
+    "disc": 1,
+    "name": "The Blacker the Berry",
+    "ms": 328829
+   },
+   {
+    "n": 14,
+    "disc": 1,
+    "name": "You Ain't Gotta Lie (Momma Said)",
+    "ms": 241689
+   },
+   {
+    "n": 15,
+    "disc": 1,
+    "name": "i",
+    "ms": 336012
+   },
+   {
+    "n": 16,
+    "disc": 1,
+    "name": "Mortal Man",
+    "ms": 727102
+   }
+  ],
+  "pitch": "Jazz, funk and a whole argument with America."
+ },
+ {
+  "by": "Theo",
+  "title": "Éthiopiques, Vol. 4: Ethio Jazz & Musique Instrumentale (1969-1974)",
+  "artist": "Mulatu Astatke",
+  "year": 1998,
+  "genre": "Worldwide",
+  "country": "Ethiopia",
+  "language": "Instrumental",
+  "cover_url": "https://is1-ssl.mzstatic.com/image/thumb/Features125/v4/f3/95/07/f39507fc-93bc-bcbe-ff63-5eee27936310/dj.tbywneqv.jpg/600x600bb.jpg",
+  "apple_id": 78928362,
+  "track_count": 14,
+  "duration_ms": 3943932,
+  "tracks": [
+   {
+    "n": 1,
+    "disc": 1,
+    "name": "Yèkèrmo Sèw (A Man of Experience and Wisdom)",
+    "ms": 255560
+   },
+   {
+    "n": 2,
+    "disc": 1,
+    "name": "Mètché Dershé (When Am I Going to Reach There?)",
+    "ms": 240187
+   },
+   {
+    "n": 3,
+    "disc": 1,
+    "name": "Kasalèfkut Hulu (From All the Time I Have Passed)",
+    "ms": 165640
+   },
+   {
+    "n": 4,
+    "disc": 1,
+    "name": "Tezeta (Nostalgia)",
+    "ms": 376640
+   },
+   {
+    "n": 5,
+    "disc": 1,
+    "name": "Yègellé Tezeta (My Own Memory)",
+    "ms": 198120
+   },
+   {
+    "n": 6,
+    "disc": 1,
+    "name": "Munayé (My Muna)",
+    "ms": 303293
+   },
+   {
+    "n": 7,
+    "disc": 1,
+    "name": "Gubèlyé (My Gubel)",
+    "ms": 280307
+   },
+   {
+    "n": 8,
+    "disc": 1,
+    "name": "Asmarina (My Asmara)",
+    "ms": 298573
+   },
+   {
+    "n": 9,
+    "disc": 1,
+    "name": "Yèkatit (February)",
+    "ms": 237813
+   },
+   {
+    "n": 10,
+    "disc": 1,
+    "name": "Nètsanèt (Liberty)",
+    "ms": 336893
+   },
+   {
+    "n": 11,
+    "disc": 1,
+    "name": "Tezetayé Antchi Lidj (Baby, My Unforgettable Remembrance)",
+    "ms": 364387
+   },
+   {
+    "n": 12,
+    "disc": 1,
+    "name": "Sabyé (My Saba)",
+    "ms": 328213
+   },
+   {
+    "n": 13,
+    "disc": 1,
+    "name": "Ené Alantchi Alnorem (I Can't Live Without You)",
+    "ms": 302293
+   },
+   {
+    "n": 14,
+    "disc": 1,
+    "name": "Dèwèl (Bell)",
+    "ms": 256013
+   }
+  ],
+  "pitch": "Addis Ababa jazz from the early seventies. Pure atmosphere."
+ },
+ {
+  "by": "Priya",
+  "title": "Transa (2012 Remaster)",
+  "artist": "Caetano Veloso",
+  "year": 1972,
+  "genre": "MPB",
+  "country": "Brazil",
+  "language": "Portuguese",
+  "cover_url": "https://is1-ssl.mzstatic.com/image/thumb/Music124/v4/27/12/b2/2712b23f-21d2-7e27-6896-8af0d216509d/00602537065974.rgb.jpg/600x600bb.jpg",
+  "apple_id": 1443511751,
+  "track_count": 7,
+  "duration_ms": 2227027,
+  "tracks": [
+   {
+    "n": 1,
+    "disc": 1,
+    "name": "You Don't Know Me",
+    "ms": 228853
+   },
+   {
+    "n": 2,
+    "disc": 1,
+    "name": "Nine Out of Ten",
+    "ms": 296440
+   },
+   {
+    "n": 3,
+    "disc": 1,
+    "name": "Triste Bahia",
+    "ms": 584107
+   },
+   {
+    "n": 4,
+    "disc": 1,
+    "name": "It's a Long Way",
+    "ms": 366480
+   },
+   {
+    "n": 5,
+    "disc": 1,
+    "name": "Mora na Filosofia",
+    "ms": 375173
+   },
+   {
+    "n": 6,
+    "disc": 1,
+    "name": "Neolithic Man",
+    "ms": 294387
+   },
+   {
+    "n": 7,
+    "disc": 1,
+    "name": "Nostalgia",
+    "ms": 81587
+   }
+  ],
+  "pitch": "Recorded in exile in London, homesick in two languages."
+ },
+ {
+  "by": "Sam",
+  "title": "Blue",
+  "artist": "Joni Mitchell",
+  "year": 1971,
+  "genre": "Singer/Songwriter",
+  "country": "Canada",
+  "language": "English",
+  "cover_url": "https://is1-ssl.mzstatic.com/image/thumb/Music125/v4/00/a2/43/00a24363-cf69-bfd2-a26a-a042d57ab141/075992719926.jpg/600x600bb.jpg",
+  "apple_id": 1492263092,
+  "track_count": 10,
+  "duration_ms": 2170362,
+  "tracks": [
+   {
+    "n": 1,
+    "disc": 1,
+    "name": "All I Want",
+    "ms": 214333
+   },
+   {
+    "n": 2,
+    "disc": 1,
+    "name": "My Old Man",
+    "ms": 214880
+   },
+   {
+    "n": 3,
+    "disc": 1,
+    "name": "Little Green",
+    "ms": 207667
+   },
+   {
+    "n": 4,
+    "disc": 1,
+    "name": "Carey",
+    "ms": 182693
+   },
+   {
+    "n": 5,
+    "disc": 1,
+    "name": "Blue",
+    "ms": 185373
+   },
+   {
+    "n": 6,
+    "disc": 1,
+    "name": "California",
+    "ms": 231033
+   },
+   {
+    "n": 7,
+    "disc": 1,
+    "name": "This Flight Tonight",
+    "ms": 171107
+   },
+   {
+    "n": 8,
+    "disc": 1,
+    "name": "River",
+    "ms": 244987
+   },
+   {
+    "n": 9,
+    "disc": 1,
+    "name": "A Case of You",
+    "ms": 262827
+   },
+   {
+    "n": 10,
+    "disc": 1,
+    "name": "The Last Time I Saw Richard",
+    "ms": 255462
+   }
+  ],
+  "pitch": "Somehow none of us has sat down with this one."
+ },
+ {
+  "by": "Henri",
+  "title": "In the Heart of the Moon",
+  "artist": "Ali Farka Touré & Toumani Diabate",
+  "year": 2005,
+  "genre": "Worldwide",
+  "country": "Mali",
+  "language": "Instrumental",
+  "cover_url": "https://is1-ssl.mzstatic.com/image/thumb/Music113/v4/3d/f8/a6/3df8a636-ec51-75b1-37ba-039302501a0f/0859381180807.jpg/600x600bb.jpg",
+  "apple_id": 1471581781,
+  "track_count": 12,
+  "duration_ms": 3279559,
+  "tracks": [
+   {
+    "n": 1,
+    "disc": 1,
+    "name": "Debe",
+    "ms": 295573
+   },
+   {
+    "n": 2,
+    "disc": 1,
+    "name": "Kala",
+    "ms": 306693
+   },
+   {
+    "n": 3,
+    "disc": 1,
+    "name": "Mamadou Boutiquier",
+    "ms": 304960
+   },
+   {
+    "n": 4,
+    "disc": 1,
+    "name": "Monsieur le Maire de Niafunké",
+    "ms": 238907
+   },
+   {
+    "n": 5,
+    "disc": 1,
+    "name": "Kaira",
+    "ms": 384893
+   },
+   {
+    "n": 6,
+    "disc": 1,
+    "name": "Simbo",
+    "ms": 240187
+   },
+   {
+    "n": 7,
+    "disc": 1,
+    "name": "Ai Ga Bani",
+    "ms": 274453
+   },
+   {
+    "n": 8,
+    "disc": 1,
+    "name": "Soumbou Ya Ya",
+    "ms": 210293
+   },
+   {
+    "n": 9,
+    "disc": 1,
+    "name": "Naweye Toro",
+    "ms": 263827
+   },
+   {
+    "n": 10,
+    "disc": 1,
+    "name": "Kadi Kadi",
+    "ms": 201360
+   },
+   {
+    "n": 11,
+    "disc": 1,
+    "name": "Gomni",
+    "ms": 257493
+   },
+   {
+    "n": 12,
+    "disc": 1,
+    "name": "Hawa Dolo",
+    "ms": 300920
+   }
+  ],
+  "pitch": "Guitar and kora having a quiet conversation."
+ },
+ {
+  "by": "Priya",
+  "title": "Promises (feat. London Symphony Orchestra)",
+  "artist": "Floating Points, Pharoah Sanders, London Symphony Orchestra & Sam Shepherd",
+  "year": 2021,
+  "genre": "Electronic",
+  "country": "United Kingdom",
+  "language": "Instrumental",
+  "cover_url": "https://is1-ssl.mzstatic.com/image/thumb/Music126/v4/af/dc/6b/afdc6b88-b275-de4e-3098-63dff171dffb/680899009720.jpg/600x600bb.jpg",
+  "apple_id": 1550697816,
+  "track_count": 9,
+  "duration_ms": 2797445,
+  "tracks": [
+   {
+    "n": 1,
+    "disc": 1,
+    "name": "Movement 1 (feat. London Symphony Orchestra)",
+    "ms": 384152
+   },
+   {
+    "n": 2,
+    "disc": 1,
+    "name": "Movement 2 (feat. London Symphony Orchestra)",
+    "ms": 151328
+   },
+   {
+    "n": 3,
+    "disc": 1,
+    "name": "Movement 3 (feat. London Symphony Orchestra)",
+    "ms": 152089
+   },
+   {
+    "n": 4,
+    "disc": 1,
+    "name": "Movement 4 (feat. London Symphony Orchestra)",
+    "ms": 151771
+   },
+   {
+    "n": 5,
+    "disc": 1,
+    "name": "Movement 5 (feat. London Symphony Orchestra)",
+    "ms": 265224
+   },
+   {
+    "n": 6,
+    "disc": 1,
+    "name": "Movement 6 (feat. London Symphony Orchestra)",
+    "ms": 530894
+   },
+   {
+    "n": 7,
+    "disc": 1,
+    "name": "Movement 7 (feat. London Symphony Orchestra)",
+    "ms": 568934
+   },
+   {
+    "n": 8,
+    "disc": 1,
+    "name": "Movement 8 (feat. London Symphony Orchestra)",
+    "ms": 442961
+   },
+   {
+    "n": 9,
+    "disc": 1,
+    "name": "Movement 9 (feat. London Symphony Orchestra)",
+    "ms": 150092
+   }
+  ],
+  "pitch": "One idea, held for 46 minutes. Headphones."
+ },
+ {
+  "by": "Sam",
+  "title": "Hounds of Love",
+  "artist": "Kate Bush",
+  "year": 1985,
+  "genre": "Pop",
+  "country": "United Kingdom",
+  "language": "English",
+  "cover_url": "https://is1-ssl.mzstatic.com/image/thumb/Music126/v4/2c/3e/c9/2c3ec991-0f6e-bec3-7eff-750f50c5b3a6/cover.jpg/600x600bb.jpg",
+  "apple_id": 1675375084,
+  "track_count": 12,
+  "duration_ms": 2846946,
+  "tracks": [
+   {
+    "n": 1,
+    "disc": 1,
+    "name": "Running Up That Hill (A Deal With God)",
+    "ms": 298933
+   },
+   {
+    "n": 2,
+    "disc": 1,
+    "name": "Hounds of Love",
+    "ms": 183267
+   },
+   {
+    "n": 3,
+    "disc": 1,
+    "name": "The Big Sky (Special Single Mix)",
+    "ms": 278160
+   },
+   {
+    "n": 4,
+    "disc": 1,
+    "name": "Mother Stands For Comfort",
+    "ms": 188400
+   },
+   {
+    "n": 5,
+    "disc": 1,
+    "name": "Cloudbusting",
+    "ms": 310160
+   },
+   {
+    "n": 6,
+    "disc": 1,
+    "name": "And Dream of Sheep",
+    "ms": 165773
+   },
+   {
+    "n": 7,
+    "disc": 1,
+    "name": "Under Ice",
+    "ms": 141800
+   },
+   {
+    "n": 8,
+    "disc": 1,
+    "name": "Waking the Witch",
+    "ms": 258733
+   },
+   {
+    "n": 9,
+    "disc": 1,
+    "name": "Watching You Without Me",
+    "ms": 247293
+   },
+   {
+    "n": 10,
+    "disc": 1,
+    "name": "Jig of Life",
+    "ms": 244307
+   },
+   {
+    "n": 11,
+    "disc": 1,
+    "name": "Hello Earth",
+    "ms": 373093
+   },
+   {
+    "n": 12,
+    "disc": 1,
+    "name": "The Morning Fog",
+    "ms": 157027
+   }
+  ],
+  "pitch": "Side two is a whole other album. Do not skip it."
+ },
+ {
+  "by": "Maya",
+  "title": "Con Todo El Mundo",
+  "artist": "Khruangbin",
+  "year": 2018,
+  "genre": "Indie Rock",
+  "country": "United States",
+  "language": "Instrumental",
+  "cover_url": "https://is1-ssl.mzstatic.com/image/thumb/Music115/v4/17/67/2e/17672e3b-9d01-2d5e-9b43-38f44b40f654/656605145365.jpg/600x600bb.jpg",
+  "apple_id": 1299241642,
+  "track_count": 10,
+  "duration_ms": 2520501,
+  "tracks": [
+   {
+    "n": 1,
+    "disc": 1,
+    "name": "Cómo Me Quieres",
+    "ms": 225154
+   },
+   {
+    "n": 2,
+    "disc": 1,
+    "name": "Lady and Man",
+    "ms": 258044
+   },
+   {
+    "n": 3,
+    "disc": 1,
+    "name": "Maria También",
+    "ms": 190999
+   },
+   {
+    "n": 4,
+    "disc": 1,
+    "name": "August 10",
+    "ms": 265410
+   },
+   {
+    "n": 5,
+    "disc": 1,
+    "name": "Cómo Te Quiero",
+    "ms": 242536
+   },
+   {
+    "n": 6,
+    "disc": 1,
+    "name": "Shades of Man",
+    "ms": 227148
+   },
+   {
+    "n": 7,
+    "disc": 1,
+    "name": "Evan Finds the Third Room",
+    "ms": 240743
+   },
+   {
+    "n": 8,
+    "disc": 1,
+    "name": "A Hymn",
+    "ms": 190534
+   },
+   {
+    "n": 9,
+    "disc": 1,
+    "name": "Rules",
+    "ms": 269033
+   },
+   {
+    "n": 10,
+    "disc": 1,
+    "name": "Friday Morning",
+    "ms": 410900
+   }
+  ],
+  "pitch": "Good on a long drive, better on a short one."
+ }
+]

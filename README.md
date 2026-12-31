@@ -1,0 +1,55 @@
+# For the Record
+
+Our album club. Every week the club listens to one album, front to back. During the week everyone scores it
+(0.0 to 10.0), picks a favorite track and writes a review. Reviews stay off the record until Sunday night, or
+until everyone's in, and then they're revealed together.
+
+The app lives at `https://<github-username>.github.io/for-the-record/` once it's set up ([SETUP.md](SETUP.md)).
+It installs to the home screen on iPhone and Android.
+
+## How a week works
+
+- **Sunday, 11 PM New York time:** last week's reviews are revealed, and the new album is drawn.
+- **The draw:** if someone locked an album in for that week, it's that one. Otherwise it's a random album from the
+  pool, preferring one from a different suggester and a different genre than last week's.
+- **Locks:** everyone can lock one album in for one future week at a time. Others see that the week is taken,
+  but not which album or who locked it.
+- **Early reveal:** once every member has put a review on the record, the reviews are revealed straight away.
+- **Late reviews:** after a reveal, anyone who hadn't submitted can still add a review. It's marked late.
+- **Secrets:** nobody sees who suggested an album until its reveal.
+
+## What's in this folder
+
+| Path | What it is |
+|---|---|
+| `app/` | The app itself: plain HTML, CSS and JavaScript, with no build step. This folder is what gets published. |
+| `app/js/config.js` | The Supabase address and publishable key. Empty means the local demo. |
+| `supabase/schema.sql` | The database: tables, who may see what, and the weekly draw and reveal. Paste into Supabase's SQL Editor. |
+| `tools/` | Things for this computer only: the local test server, the database tests, and the icon drawer. |
+| `.github/workflows/pages.yml` | Publishes `app/` to GitHub Pages on every push to `main`. |
+| `SETUP.md` | Step-by-step setup for Supabase, GitHub Pages and the phones. |
+
+## How it fits together
+
+The app never reads the database tables directly. It calls a handful of database functions (`get_state`,
+`save_review`, `suggest_album` and so on), and each one checks who is asking and hides what isn't theirs to see
+yet: other people's reviews before the reveal, who suggested what, and whose lock is whose. Every function returns
+the whole state of the club, which the app then shows.
+
+A timer in the database (`pg_cron`) runs `tick()` every 5 minutes to reveal and draw on time. The app also runs it
+whenever someone opens it, so weeks still change if the timer is ever off.
+
+## Trying it on this computer
+
+```powershell
+cd tools
+npm install
+npm run serve
+```
+
+Then open http://localhost:5180/app/. While `app/js/config.js` is empty, the app runs as a demo: the real database
+rules run inside the browser with five made-up members, and the **Demo** button lets you switch members, move the
+clock forward, and have the others submit reviews. Once `config.js` is filled in, add `?demo` to the address
+(http://localhost:5180/app/?demo) to get the demo back on this computer.
+
+Database tests: `npm test` (in `tools`).

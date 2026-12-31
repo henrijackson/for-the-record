@@ -1,0 +1,14 @@
+{
+  "name": "for-the-record-tools",
+  "private": true,
+  "type": "module",
+  "description": "Local tools for For the Record: dev server, database tests, icon maker. Not deployed.",
+  "scripts": {
+    "serve": "node serve.mjs",
+    "test": "node test-sql.mjs",
+    "icons": "node make-icons.mjs"
+  },
+  "devDependencies": {
+    "@electric-sql/pglite": "0.6.4"
+  }
+}

@@ -1,0 +1,93 @@
+# Putting For the Record online
+
+Two free accounts, about 30 minutes. You do the sign-ups; I do the rest.
+
+| What | Service | Cost |
+|---|---|---|
+| Shared database, sign-in, and the Sunday timer | Supabase | Free plan |
+| Hosting (the link everyone opens on their phones) | GitHub Pages | Free (public repository) |
+
+Sign up for both with a personal email, not a school or work one.
+
+---
+
+## Part 1: Supabase (the shared database)
+
+1. Go to **supabase.com** and sign up.
+2. Click **New project**.
+   - Name: `for-the-record`
+   - Database password: let it generate one and save it in your password manager. The app never needs it.
+   - Region: **East US** (good for members on the US East Coast and in Europe).
+   - Wait a minute or two while it sets up.
+3. Set up the database: open **SQL Editor** (left sidebar), then **New query**. Paste in the whole file
+   `for-the-record/supabase/schema.sql`, then click **Run**. You should see "Success. No rows returned."
+   It's safe to run again later: when I change the rules, you'll paste in the new version the same way.
+4. Check the Sunday timer: open **Integrations**, then **Cron** (on some projects it's **Database**, then **Cron Jobs**).
+   You should see a job called `for-the-record-tick` that runs every 5 minutes. It reveals reviews and draws the
+   new album on time. If it isn't there, tell me. The app still changes weeks whenever someone opens it.
+5. Turn off email confirmation, so new accounts work straight away:
+   **Authentication**, then **Sign In / Providers**, then **Email**. Switch **Confirm email** off and save.
+   Leave **Allow new users to sign up** on for now.
+6. Get the two connection values: **Project Settings**, then **API Keys**. Copy:
+   - the **Project URL** (looks like `https://abcdefgh.supabase.co`; if it isn't on that page, it's under **Data API** or the **Connect** button at the top)
+   - the **publishable** key (starts `sb_publishable_`; older projects call it the **anon / public** key)
+
+   Never share the **secret** or **service_role** key. The app doesn't use it, and it gets around every rule.
+7. Send me those two values, and I'll put them in `app/js/config.js`. They're safe to be public: the database rules
+   decide who can see what.
+
+---
+
+## Part 2: GitHub Pages (the hosting)
+
+1. If you don't have a personal GitHub account yet, sign up at **github.com**. If your browser is signed in to a
+   school or work GitHub account, use a private or incognito window so the two stay separate.
+2. Sign in to the GitHub tool on this computer. It isn't signed in to any account yet. Run:
+
+   ```powershell
+   gh auth login
+   ```
+
+   - Choose **GitHub.com**, then **HTTPS**, then **Login with a web browser**.
+   - It shows an 8-character code. Open **github.com/login/device**, sign in with your **personal** account
+     (in a private window if your browser knows a school or work account), and enter the code.
+3. Tell me it's done and your GitHub username. I'll then:
+   - check that the tool is using your personal account,
+   - create a public repository called **for-the-record** under your account,
+   - label the changes with your account's private GitHub email address, not your real one,
+   - switch on GitHub Pages and publish.
+
+   The repository has to be **public** for free hosting. Anyone could read the *code*, but not the club's data:
+   albums, reviews and accounts live in Supabase, behind sign-in.
+4. About a minute later the app is live at:
+   `https://<your-github-username>.github.io/for-the-record/`
+5. Back in Supabase, open **Authentication**, then **URL Configuration**, and set **Site URL** to that address.
+   Password-reset emails link back to it.
+
+After that, every change I push goes live in about a minute.
+
+---
+
+## Part 3: On your phones
+
+**You go first.** The first person to join becomes the club admin.
+
+1. Open the link above on your phone.
+   - **iPhone:** in Safari, tap **Share**, then **Add to Home Screen**. The name under the icon is **The Record**,
+     because the full name gets cut off; you can change it in that box.
+   - **Android:** in Chrome, tap the **⋮** menu, then **Install app** (or **Add to Home screen**).
+2. Open the app from the home screen, tap **New here? Create an account**, then pick the name the club will see.
+3. Send the link to everyone else. They do the same two steps.
+4. **Once everyone is in:** in Supabase, go to **Authentication**, then **Sign In / Providers**, and switch
+   **Allow new users to sign up** off. That way nobody else can make an account.
+5. **Before Sunday, January 3 at 11 PM New York time:** everyone adds a few albums in **Up next**, so the first draw
+   has plenty to choose from.
+
+## Your admin tools
+
+Tap your initial in the top corner, then scroll to **Admin**:
+
+- **Redraw this week:** swaps this week's album for another random one. It only works until someone puts a
+  review on the record.
+- **Weeks off:** takes a future week off (no album that week). Any lock on that week is cancelled.
+- **Remove from the pool:** open any album in **Up next**.

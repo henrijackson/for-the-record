@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <circle cx="32" cy="32" r="31" fill="#151318"/>
+  <circle cx="32" cy="32" r="26.5" fill="none" stroke="#26232b" stroke-width="1.2"/>
+  <circle cx="32" cy="32" r="21.5" fill="none" stroke="#26232b" stroke-width="1.2"/>
+  <circle cx="32" cy="32" r="12.5" fill="#e2673a"/>
+  <circle cx="32" cy="32" r="2.2" fill="#141217"/>
+</svg>

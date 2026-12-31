@@ -1,0 +1,167 @@
+// The local demo. It runs the club's real database rules (supabase/schema.sql) inside the
+// browser with PGlite, a copy of Postgres, so the whole app can be tried without a Supabase
+// project: five made-up members, real albums, and a clock you can move forward.
+// The demo keeps its data in this browser between visits. Use one tab at a time.
+import { cleanTitle } from './music.js';
+
+const PGLITE_SOURCES = [
+  '/tools/node_modules/@electric-sql/pglite/dist/index.js', // the local test server
+  'https://cdn.jsdelivr.net/npm/@electric-sql/pglite@0.6.4/dist/index.js',
+];
+const SCHEMA_URL = '../supabase/schema.sql';
+// ?demo=scratch runs a throwaway demo in memory, so a second tab doesn't disturb the saved one.
+const SCRATCH = new URLSearchParams(location.search).get('demo') === 'scratch';
+const DB_NAME = SCRATCH ? undefined : 'idb://for-the-record-demo';
+const KEY = SCRATCH ? 'ftr-scratch-' : 'ftr-demo-';
+
+export const PEOPLE = [
+  { name: 'Henri', tz: 'America/New_York' },
+  { name: 'Maya', tz: 'Europe/Paris' },
+  { name: 'Sam', tz: 'America/New_York' },
+  { name: 'Theo', tz: 'America/Chicago' },
+  { name: 'Priya', tz: 'America/New_York' },
+  { name: 'Someone new', tz: 'America/New_York', joins: false },
+].map((p, i) => ({ ...p, id: `00000000-0000-4000-8000-${String(i + 1).padStart(12, '0')}` }));
+
+// Stand-ins for the parts of Supabase the schema relies on: its roles and auth.uid().
+const AUTH_STUB = `
+  do $$ begin
+    if not exists (select 1 from pg_roles where rolname = 'anon') then create role anon nologin; end if;
+    if not exists (select 1 from pg_roles where rolname = 'authenticated') then create role authenticated nologin; end if;
+    if not exists (select 1 from pg_roles where rolname = 'service_role') then create role service_role nologin; end if;
+  end $$;
+  create schema if not exists auth;
+  create table if not exists auth.users (id uuid primary key, email text);
+  create or replace function auth.uid() returns uuid language sql stable as
+    $$ select nullif(current_setting('request.jwt.claim.sub', true), '')::uuid $$;
+  grant usage on schema auth to anon, authenticated;
+  grant execute on function auth.uid() to anon, authenticated;
+`;
+
+const LINES = [
+  'Took two listens, but the back half really opened up for me.',
+  'The production is gorgeous. I kept turning it up.',
+  "Not really my thing, but I get why people love it.",
+  'Perfect for a late-night walk. The sequencing is spot on.',
+  'A couple of tracks dragged. The highs are very high, though.',
+  "I'd never have picked this myself, which is exactly why I'm glad we did.",
+  'Front to back, no skips.',
+  'The opener alone is worth it.',
+  '',
+];
+
+async function loadPGlite() {
+  for (const src of PGLITE_SOURCES) {
+    try { return (await import(src)).PGlite; } catch { /* try the next source */ }
+  }
+  throw new Error("The demo database couldn't load. Start the local test server (see README) and reload.");
+}
+
+export async function createDemoBackend() {
+  const PGlite = await loadPGlite();
+  const db = await PGlite.create(DB_NAME);
+  const schema = await (await fetch(SCHEMA_URL, { cache: 'no-store' })).text();
+
+  if (SCRATCH) { localStorage.removeItem(`${KEY}offset`); localStorage.removeItem(`${KEY}user`); }
+  let offset = Number(localStorage.getItem(`${KEY}offset`)) || 0;
+  let user = localStorage.getItem(`${KEY}user`) || PEOPLE[0].id;
+  if (!PEOPLE.some((p) => p.id === user)) user = PEOPLE[0].id;
+  const nowIso = () => new Date(Date.now() + offset).toISOString();
+  const setOffset = (ms) => { offset = ms; localStorage.setItem(`${KEY}offset`, String(ms)); };
+
+  // Call an app function as one of the demo members, the way Supabase would for a signed-in phone.
+  async function rpcAs(uid, fn, args = {}) {
+    const keys = Object.keys(args);
+    const q = `select public.${fn}(${keys.map((k, i) => `${k} => $${i + 1}`).join(', ')}) as r`;
+    const vals = keys.map((k) => (args[k] !== null && typeof args[k] === 'object' ? JSON.stringify(args[k]) : args[k]));
+    return db.transaction(async (tx) => {
+      await tx.query("select set_config('request.jwt.claim.sub', $1, true), set_config('app.now', $2, true)", [uid, nowIso()]);
+      await tx.exec('set local role authenticated');
+      return (await tx.query(q, vals)).rows[0].r;
+    });
+  }
+
+  async function install() {
+    await db.exec(AUTH_STUB);
+    await db.exec(schema);
+  }
+
+  async function seed() {
+    for (const p of PEOPLE) {
+      await db.query('insert into auth.users (id, email) values ($1, $2) on conflict do nothing',
+        [p.id, `${p.name.toLowerCase().replace(/\W/g, '')}@example.com`]);
+    }
+    for (const p of PEOPLE.filter((x) => x.joins !== false)) {
+      await rpcAs(p.id, 'join_club', { p_name: p.name, p_time_zone: p.tz });
+    }
+    const albums = await (await fetch('js/demo-albums.json', { cache: 'no-store' })).json();
+    const byName = Object.fromEntries(PEOPLE.map((p) => [p.name, p.id]));
+    for (const a of albums) {
+      const { by, ...album } = a;
+      await rpcAs(byName[by] || PEOPLE[0].id, 'suggest_album', { p: { ...album, title: cleanTitle(album.title) } });
+    }
+    const ids = Object.fromEntries((await db.query('select title, id from public.albums')).rows.map((r) => [r.title, r.id]));
+    const heard = [['Maya', 'Kid A'], ['Henri', 'Blue'], ['Theo', 'Blue']];
+    for (const [who, title] of heard) {
+      if (ids[title]) await rpcAs(byName[who], 'set_heard', { p_album: ids[title], p_heard: true });
+    }
+  }
+
+  await install();
+  if ((await db.query('select count(*)::int as n from public.members')).rows[0].n === 0) await seed();
+
+  const randomReview = (album) => {
+    const score = Math.min(10, Math.max(3, Math.round((6.8 + (Math.random() + Math.random() + Math.random() - 1.5) * 2.4) * 10) / 10));
+    const tracks = album?.tracks || [];
+    return {
+      p_score: score,
+      p_favorite_track: tracks.length ? tracks[Math.floor(Math.random() * tracks.length)].name : '',
+      p_would_relisten: score >= 6.5 ? Math.random() < 0.85 : Math.random() < 0.25,
+      p_body: LINES[Math.floor(Math.random() * LINES.length)],
+    };
+  };
+
+  return {
+    mode: 'demo',
+    rpc: (fn, args) => rpcAs(user, fn, args),
+    auth: {
+      session: async () => ({ user: { id: user } }),
+      signIn: async () => {}, signUp: async () => ({ needsConfirm: false }),
+      sendReset: async () => {}, setPassword: async () => {}, signOut: async () => {},
+      onChange: () => {},
+    },
+    demo: {
+      people: PEOPLE,
+      get user() { return user; },
+      setUser(id) { user = id; localStorage.setItem(`${KEY}user`, id); },
+      now: () => new Date(Date.now() + offset),
+      shifted: () => Math.abs(offset) > 60_000,
+      advance(ms) { setOffset(offset + ms); },
+      // Move the clock to just after the next Sunday changeover.
+      toChangeover(state) { setOffset(Date.parse(state.next_week_starts) + 60_000 - Date.now()); },
+      // Other members put reviews on the record for the current week: one of them, or all.
+      async othersReview(state, all) {
+        const week = state.current;
+        if (!week?.album) throw new Error('There is no album this week.');
+        if (week.revealed_at) throw new Error('This week is already revealed.');
+        const waiting = week.progress.filter((p) => !p.submitted && p.user_id !== user);
+        if (!waiting.length) throw new Error('Everyone else is already on the record.');
+        const who = all ? waiting : [waiting[Math.floor(Math.random() * waiting.length)]];
+        for (const p of who) {
+          await rpcAs(p.user_id, 'save_review', { p_week: week.id, ...randomReview(week.album), p_submit: true });
+        }
+        return who.map((p) => p.name);
+      },
+      async reset() {
+        await db.exec(`drop schema if exists public cascade; create schema public;
+          grant usage on schema public to public; drop schema if exists auth cascade;`);
+        setOffset(0);
+        user = PEOPLE[0].id;
+        localStorage.setItem(`${KEY}user`, user);
+        Object.keys(localStorage).filter((k) => k.startsWith('ftr-draft:')).forEach((k) => localStorage.removeItem(k));
+        await install();
+        await seed();
+      },
+    },
+  };
+}

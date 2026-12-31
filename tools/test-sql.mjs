@@ -1,0 +1,349 @@
+// Tests the database rules in supabase/schema.sql against a real Postgres (PGlite, in memory).
+// Run from the tools folder:  node test-sql.mjs
+import { PGlite } from '@electric-sql/pglite';
+import { readFile } from 'node:fs/promises';
+import assert from 'node:assert/strict';
+
+const schema = await readFile(new URL('../supabase/schema.sql', import.meta.url), 'utf8');
+const db = new PGlite();
+
+// Stand-ins for the parts of Supabase the schema relies on.
+await db.exec(`
+  create role anon nologin; create role authenticated nologin; create role service_role nologin;
+  create schema auth;
+  create table auth.users (id uuid primary key, email text);
+  create function auth.uid() returns uuid language sql stable as
+    $$ select nullif(current_setting('request.jwt.claim.sub', true), '')::uuid $$;
+  grant usage on schema auth to anon, authenticated;
+  grant execute on function auth.uid() to anon, authenticated;
+`);
+
+const results = [];
+async function step(name, fn) {
+  try { await fn(); results.push(true); console.log('  ok    ' + name); }
+  catch (e) { results.push(false); console.log('  FAIL  ' + name + '\n        ' + String(e.message || e).split('\n').join('\n        ')); }
+}
+
+const U = {};
+['henri', 'ana', 'ben', 'cleo', 'dev', 'eve'].forEach((n, i) => (U[n] = `00000000-0000-4000-8000-00000000000${i + 1}`));
+let now = '';
+const et = (s) => `${s} America/New_York`;
+
+// Call an app function as a signed-in user, the way the app does through Supabase.
+async function call(user, fn, args = {}) {
+  const keys = Object.keys(args);
+  const q = `select public.${fn}(${keys.map((k, i) => `${k} => $${i + 1}`).join(', ')}) as r`;
+  const vals = keys.map((k) => (args[k] !== null && typeof args[k] === 'object' ? JSON.stringify(args[k]) : args[k]));
+  await db.exec(`set request.jwt.claim.sub = '${user || ''}'; set app.now = '${now}'; set role authenticated;`);
+  try { return (await db.query(q, vals)).rows[0].r; }
+  finally { await db.exec('reset role;'); }
+}
+async function fails(user, fn, args, re) {
+  let err;
+  try { await call(user, fn, args); } catch (e) { err = e; }
+  assert.ok(err, `${fn} should have been refused`);
+  assert.match(err.message, re);
+}
+async function sql(q, params) { await db.exec(`set app.now = '${now}';`); return (await db.query(q, params)).rows; }
+const rv = (week, score, submit, x = {}) => ({
+  p_week: week, p_score: score, p_favorite_track: x.fav ?? '', p_would_relisten: x.relisten ?? null,
+  p_body: x.body ?? '', p_submit: submit,
+});
+
+let appleId = 1000;
+const by = {};
+const album = (title, artist, genre, extra = {}) => ({
+  title, artist, genre, year: 2000, country: 'United Kingdom', language: 'English',
+  cover_url: 'https://example.com/cover.jpg', apple_id: ++appleId, track_count: 2, duration_ms: 400000,
+  tracks: [{ n: 1, name: 'Intro', ms: 200000 }, { n: 2, name: 'Outro', ms: 200000 }], pitch: 'Trust me on this one', ...extra,
+});
+async function suggest(who, a) { by[a.title] = who; return call(U[who], 'suggest_album', { p: a }); }
+const idOf = async (title) => (await call(U.henri, 'get_state')).pool.find((a) => a.title === title)?.id;
+
+console.log('\nFor the Record: database tests\n');
+
+await step('schema loads', () => db.exec(schema));
+await step('schema can be run a second time', () => db.exec(schema));
+for (const [n, id] of Object.entries(U)) await db.query('insert into auth.users (id, email) values ($1, $2)', [id, `${n}@example.com`]);
+
+await step('no direct table access, internal functions locked', async () => {
+  await db.exec(`set request.jwt.claim.sub = '${U.henri}'; set role authenticated;`);
+  try {
+    await assert.rejects(db.query('select * from public.albums'), /permission denied/);
+    await assert.rejects(db.query('select public.open_week(1)'), /permission denied/);
+    await assert.rejects(db.query('select public.draw_album(1)'), /permission denied/);
+  } finally { await db.exec('reset role;'); }
+});
+await step('signed-out callers are turned away', () => fails(null, 'get_state', {}, /sign in/));
+
+now = et('2026-12-31 09:00');
+await step('first member becomes the admin', async () => {
+  const s = await call(U.henri, 'join_club', { p_name: 'Henri', p_time_zone: 'America/New_York' });
+  assert.equal(s.joined, true);
+  assert.equal(s.me.is_admin, true);
+});
+await step('others join as members; time zones are checked', async () => {
+  let s = await call(U.ana, 'join_club', { p_name: 'Ana', p_time_zone: 'Europe/Berlin' });
+  assert.equal(s.me.is_admin, false);
+  assert.equal(s.me.time_zone, 'Europe/Berlin');
+  s = await call(U.ben, 'join_club', { p_name: 'Ben', p_time_zone: 'Mars/Olympus' });
+  assert.equal(s.me.time_zone, 'America/New_York');
+  await call(U.cleo, 'join_club', { p_name: 'Cleo', p_time_zone: 'America/New_York' });
+  await call(U.dev, 'join_club', { p_name: 'Dev', p_time_zone: 'America/Guayaquil' });
+});
+await step('names are unique', () => fails(U.eve, 'join_club', { p_name: 'ana' }, /already goes by/));
+await step('a non-member only gets the join screen', async () => {
+  const s = await call(U.eve, 'get_state');
+  assert.equal(s.joined, false);
+  assert.equal(s.member_count, 5);
+  assert.equal(s.pool, undefined);
+});
+await step('the club has a size limit', async () => {
+  await sql('update club set max_members = 5');
+  await fails(U.eve, 'join_club', { p_name: 'Eve' }, /full/);
+});
+
+await step('members suggest albums', async () => {
+  await suggest('henri', album('H-Rock', 'Artist H1', 'Rock'));
+  await suggest('henri', album('H-Jazz', 'Artist H2', 'Jazz'));
+  await suggest('ana', album('A-Rock', 'Artist A1', 'Rock'));
+  await suggest('ana', album('A-Pop', 'Artist A2', 'Pop'));
+  await suggest('ben', album('B-Jazz', 'Artist B1', 'Jazz'));
+  await suggest('ben', album('B-World', 'Artist B2', 'World'));
+  await suggest('cleo', album('C-Pop', 'Artist C1', 'Pop'));
+  await suggest('cleo', album('C-Folk', 'Artist C2', 'Folk', { spotify_id: '4m2880jivSbbyEGAKfITCa' }));
+  await suggest('dev', album('D-Rock', 'Artist D1', 'Rock'));
+  const s = await suggest('dev', album('D-Soul', 'Artist D2', 'Soul'));
+  assert.equal(s.pool.length, 10);
+  assert.equal(s.pool.find((a) => a.title === 'C-Folk').spotify_url, 'https://open.spotify.com/album/4m2880jivSbbyEGAKfITCa');
+});
+await step('duplicates and bad input are refused', async () => {
+  await fails(U.ben, 'suggest_album', { p: { title: 'h-rock', artist: 'artist h1', year: 2000 } }, /already in the pool/);
+  await fails(U.ben, 'suggest_album', { p: album('Other', 'X', 'Rock', { spotify_id: '4m2880jivSbbyEGAKfITCa' }) }, /already in the pool/);
+  await fails(U.ben, 'suggest_album', { p: album('Other', 'X', 'Rock', { spotify_id: 'nope' }) }, /Spotify/);
+  await fails(U.ben, 'suggest_album', { p: album('Other', 'X', 'Rock', { pitch: 'x'.repeat(201) }) }, /pitch/);
+  await fails(U.ben, 'suggest_album', { p: { title: '', artist: 'X' } }, /title and an artist/);
+  await fails(U.eve, 'suggest_album', { p: album('Other', 'X', 'Rock') }, /not in the club/);
+});
+await step('the pool hides who suggested what', async () => {
+  const s = await call(U.ana, 'get_state');
+  assert.deepEqual(s.pool.filter((a) => a.mine).map((a) => a.title).sort(), ['A-Pop', 'A-Rock']);
+  assert.ok(s.pool.every((a) => !('suggested_by' in a) && !('locked_by' in a)));
+});
+await step('editing suggestions', async () => {
+  const id = await idOf('C-Folk');
+  let s = await call(U.cleo, 'update_album', { p_album: id, p: { pitch: 'New pitch', country: 'Ireland' } });
+  const a = s.pool.find((x) => x.id === id);
+  assert.equal(a.pitch, 'New pitch');
+  assert.equal(a.country, 'Ireland');
+  assert.equal(a.genre, 'Folk');
+  await fails(U.ben, 'update_album', { p_album: id, p: { pitch: 'Hijack' } }, /Only whoever suggested it/);
+  s = await call(U.henri, 'update_album', { p_album: id, p: { genre: 'Folk Rock' } });
+  assert.equal(s.pool.find((x) => x.id === id).genre, 'Folk Rock');
+});
+await step('"I\'ve heard it" labels', async () => {
+  const id = await idOf('B-World');
+  let s = await call(U.cleo, 'set_heard', { p_album: id, p_heard: true });
+  assert.deepEqual(s.pool.find((x) => x.id === id).heard_by, ['Cleo']);
+  assert.equal(s.pool.find((x) => x.id === id).heard_by_me, true);
+  s = await call(U.cleo, 'set_heard', { p_album: id, p_heard: false });
+  assert.deepEqual(s.pool.find((x) => x.id === id).heard_by, []);
+});
+await step('locking weeks', async () => {
+  const dRock = await idOf('D-Rock'), aRock = await idOf('A-Rock'), hJazz = await idOf('H-Jazz');
+  let s = await call(U.dev, 'lock_album', { p_album: dRock, p_starts_on: '2027-01-03' });
+  assert.equal(s.pool.find((a) => a.id === dRock).locked_week, 1);
+  assert.equal(s.pool.find((a) => a.id === dRock).locked_by_me, true);
+  s = await call(U.cleo, 'lock_album', { p_album: aRock, p_starts_on: '2027-01-10' });
+  assert.equal(s.upcoming.find((w) => w.week === 2).locked, true);
+  await fails(U.cleo, 'lock_album', { p_album: hJazz, p_starts_on: '2027-01-17' }, /already have a week locked/);
+  await fails(U.ben, 'lock_album', { p_album: hJazz, p_starts_on: '2027-01-10' }, /already locked that week/);
+  await fails(U.ben, 'lock_album', { p_album: aRock, p_starts_on: '2027-01-17' }, /already locked in/);
+  await fails(U.ben, 'lock_album', { p_album: hJazz, p_starts_on: '2027-01-12' }, /listed weeks/);
+  const benSees = (await call(U.ben, 'get_state')).pool.find((a) => a.id === aRock);
+  assert.equal(benSees.locked_by_me, false);
+  assert.equal(benSees.locked_week, null, "other people's locks stay a surprise");
+});
+await step('before week 1 there is no current week', async () => {
+  const s = await call(U.henri, 'get_state');
+  assert.equal(s.current, null);
+  assert.equal(new Date(s.next_week_starts).toISOString(), '2027-01-04T04:00:00.000Z');
+  assert.equal(s.upcoming[0].week, 1);
+  assert.equal(s.upcoming.length, 12);
+});
+
+now = et('2027-01-03 23:00:30');
+await step('week 1 opens Sunday at 11pm with the locked album', async () => {
+  const s = await call(U.ana, 'get_state');
+  assert.equal(s.current.id, 1);
+  assert.equal(s.current.chosen_by, 'lock');
+  assert.equal(s.current.album.title, 'D-Rock');
+  assert.equal(s.current.album.tracks.length, 2);
+  assert.equal(new Date(s.current.ends_at).toISOString(), '2027-01-11T04:00:00.000Z');
+  assert.equal(s.current.suggester, null);
+  assert.equal(s.current.suggested_by_me, false);
+  assert.ok(!s.pool.some((a) => a.title === 'D-Rock'));
+  assert.equal((await call(U.dev, 'get_state')).current.suggested_by_me, true);
+  // Dev's lock is used up, so Dev can lock again.
+  await call(U.dev, 'lock_album', { p_album: await idOf('H-Jazz'), p_starts_on: '2027-01-24' });
+});
+await step('drafts stay private and reviews stay sealed', async () => {
+  let s = await call(U.ana, 'save_review', rv(1, 7.25, false, { fav: 'Intro', relisten: true, body: 'Grew on me' }));
+  assert.equal(Number(s.current.my_review.score), 7.3);
+  assert.equal(s.current.my_review.submitted_at, null);
+  s = await call(U.ben, 'save_review', rv(1, 8, true, { fav: 'Outro', relisten: false, body: 'Big fan' }));
+  assert.equal(s.current.progress.find((p) => p.name === 'Ben').submitted, true);
+  assert.equal(s.current.progress.find((p) => p.name === 'Ana').submitted, false);
+  s = await call(U.ana, 'get_state');
+  assert.equal(s.current.reviews, null);
+  assert.equal(s.current.average, null);
+  assert.equal(s.current.my_review.body, 'Grew on me');
+});
+await step('review rules', async () => {
+  await fails(U.cleo, 'save_review', rv(1, null, true), /Add a score/);
+  await fails(U.cleo, 'save_review', rv(1, 10.5, false), /0\.0 to 10\.0/);
+  await fails(U.cleo, 'save_review', rv(2, 5, false), /no album/);
+  const s = await call(U.ben, 'save_review', rv(1, 8.4, false, { body: 'Bigger fan' }));
+  assert.equal(Number(s.current.my_review.score), 8.4);
+  assert.ok(s.current.my_review.submitted_at, 'editing keeps it on the record');
+  await fails(U.ben, 'save_review', rv(1, null, false), /Add a score/);
+});
+await step('the reveal comes early once everyone is in', async () => {
+  for (const who of ['ana', 'cleo', 'dev']) await call(U[who], 'save_review', rv(1, 6, true, { body: who }));
+  let s = await call(U.ana, 'get_state');
+  assert.equal(s.current.revealed_at, null, 'not yet: Henri is missing');
+  s = await call(U.henri, 'save_review', rv(1, 9, true));
+  assert.ok(s.current.revealed_at);
+  assert.equal(s.current.reviews.length, 5);
+  assert.equal(s.current.reviews[0].name, 'Henri');
+  assert.equal(Number(s.current.average), 7.1);
+  assert.equal(s.current.suggester.name, 'Dev');
+  await fails(U.ben, 'save_review', rv(1, 5, false), /locked/);
+});
+
+now = et('2027-01-10 23:00:30');
+await step('week 2 opens with the locked album; week 1 becomes last week', async () => {
+  const s = await call(U.henri, 'get_state');
+  assert.equal(s.current.id, 2);
+  assert.equal(s.current.album.title, 'A-Rock');
+  assert.equal(s.current.chosen_by, 'lock');
+  assert.equal(s.previous.id, 1);
+  assert.equal(s.previous.reviews.length, 5);
+});
+await step('the deadline reveals whoever is in; late reviews are marked and counted', async () => {
+  for (const who of ['henri', 'ana', 'ben']) await call(U[who], 'save_review', rv(2, 5, true));
+  now = et('2027-01-17 22:59');
+  let s = await call(U.cleo, 'get_state');
+  assert.equal(s.current.id, 2);
+  assert.equal(s.current.revealed_at, null);
+  now = et('2027-01-17 23:00:10');
+  s = await call(U.cleo, 'get_state');
+  assert.equal(s.current.id, 3);
+  assert.equal(new Date(s.previous.revealed_at).toISOString(), '2027-01-18T04:00:00.000Z');
+  assert.equal(s.previous.reviews.length, 3);
+  s = await call(U.cleo, 'save_review', rv(2, 9, true));
+  assert.equal(s.previous.reviews.find((r) => r.name === 'Cleo').is_late, true);
+  assert.equal(Number(s.previous.average), 6);
+  await fails(U.cleo, 'save_review', rv(2, 1, true), /locked/);
+});
+await step("week 3 is drawn at random, skipping last week's suggester and genre", async () => {
+  const s = await call(U.henri, 'get_state');
+  assert.equal(s.current.chosen_by, 'draw');
+  assert.notEqual(by[s.current.album.title], 'ana');
+  assert.notEqual(s.current.album.genre, 'Rock');
+});
+await step('the draw is random within the rules, and relaxes genre first, then suggester', async () => {
+  const picks = new Set();
+  for (let i = 0; i < 60; i++) {
+    const [r] = await sql('select a.title, a.genre from albums a where a.id = (select public.draw_album(3))');
+    assert.notEqual(by[r.title], 'ana');
+    assert.notEqual(r.genre, 'Rock');
+    picks.add(r.title);
+  }
+  assert.ok(picks.size >= 3, `only ever picked ${[...picks]}`);
+  await db.exec('begin');
+  try {
+    await db.query(`delete from albums a where not exists (select 1 from weeks w where w.album_id = a.id) and a.title not in ('H-Rock', 'A-Pop')`);
+    for (let i = 0; i < 20; i++) {
+      const [r] = (await db.query('select title as t from albums where id = (select public.draw_album(3))')).rows;
+      assert.equal(r.t, 'H-Rock', 'same genre beats same suggester');
+    }
+    await db.query(`delete from albums where title = 'H-Rock'`);
+    assert.equal((await db.query('select title as t from albums where id = (select public.draw_album(3))')).rows[0].t, 'A-Pop');
+    await db.query(`delete from albums where title = 'A-Pop'`);
+    assert.equal((await db.query('select public.draw_album(3) as id')).rows[0].id, null);
+  } finally { await db.exec('rollback'); }
+});
+// The draws are random, so these pick whatever is still unlocked in the pool.
+const anyFree = async () => (await sql(`select a.id from albums a
+  where not exists (select 1 from weeks w where w.album_id = a.id)
+    and not exists (select 1 from locks l where l.album_id = a.id) limit 1`))[0].id;
+await step('cancelling a lock', async () => {
+  const id = await anyFree();
+  let s = await call(U.cleo, 'lock_album', { p_album: id, p_starts_on: '2027-02-07' });
+  assert.equal(s.pool.find((a) => a.id === id).locked_week, 6);
+  s = await call(U.cleo, 'cancel_lock');
+  assert.equal(s.pool.find((a) => a.id === id).locked_week, null);
+});
+await step('only the admin can redraw, pause or remove', async () => {
+  await fails(U.ben, 'admin_redraw', {}, /admin/);
+  await fails(U.ben, 'admin_set_paused', { p_starts_on: '2027-01-31', p_paused: true }, /admin/);
+  await fails(U.ben, 'remove_album', { p_album: await anyFree() }, /admin/);
+});
+await step('the admin can redraw before anyone has submitted', async () => {
+  const before = (await call(U.henri, 'get_state')).current.album.title;
+  await call(U.ana, 'save_review', rv(3, 4, false));
+  const s = await call(U.henri, 'admin_redraw');
+  assert.notEqual(s.current.album.title, before);
+  assert.equal(s.current.chosen_by, 'redraw');
+  assert.ok(s.pool.some((a) => a.title === before), 'the old album goes back in the pool');
+  assert.equal((await call(U.ana, 'get_state')).current.my_review, null, 'drafts for the old album are cleared');
+  await call(U.ben, 'save_review', rv(3, 7, true));
+  await fails(U.henri, 'admin_redraw', {}, /on the record/);
+});
+await step('pausing a week releases its lock and leaves it empty', async () => {
+  let s = await call(U.henri, 'admin_set_paused', { p_starts_on: '2027-01-24', p_paused: true });
+  const w4 = s.upcoming.find((w) => w.week === 4);
+  assert.equal(w4.paused, true);
+  assert.equal(w4.locked, false);
+  assert.equal((await call(U.dev, 'get_state')).pool.find((a) => a.title === 'H-Jazz').locked_week, null);
+  await fails(U.dev, 'lock_album', { p_album: await idOf('H-Jazz'), p_starts_on: '2027-01-24' }, /taking that week off/);
+  now = et('2027-01-24 23:05');
+  s = await call(U.henri, 'get_state');
+  assert.equal(s.current.id, 4);
+  assert.equal(s.current.album, null);
+  assert.equal(s.current.chosen_by, 'paused');
+  await fails(U.ana, 'save_review', rv(4, 5, true), /no album/);
+});
+await step('played albums stay in the catalogue', async () => {
+  const [w1] = await sql('select album_id from weeks where id = 1');
+  await fails(U.henri, 'remove_album', { p_album: w1.album_id }, /stay in the catalogue/);
+});
+await step('weeks nobody opened are skipped, and daylight saving keeps 11pm', async () => {
+  now = et('2027-03-15 09:00');
+  const s = await call(U.henri, 'get_state');
+  assert.equal(s.current.id, 11);
+  assert.equal(s.previous.id, 4);
+  assert.equal(new Date(s.current.starts_at).toISOString(), '2027-03-15T03:00:00.000Z');
+  assert.equal(new Date(s.current.ends_at).toISOString(), '2027-03-22T03:00:00.000Z');
+  const weeks = await sql('select id, revealed_at is not null as revealed from weeks order by id');
+  assert.deepEqual(weeks.map((w) => w.id), [1, 2, 3, 4, 11]);
+  assert.ok(weeks.filter((w) => w.id < 11).every((w) => w.revealed));
+});
+await step('an empty pool leaves the week empty until the admin draws', async () => {
+  let s = await call(U.henri, 'get_state');
+  for (const a of s.pool) s = await call(U.henri, 'remove_album', { p_album: a.id });
+  assert.equal(s.pool.length, 0);
+  now = et('2027-03-21 23:01');
+  s = await call(U.henri, 'get_state');
+  assert.equal(s.current.id, 12);
+  assert.equal(s.current.chosen_by, 'empty');
+  assert.equal(s.current.album, null);
+  await suggest('ana', album('Fresh', 'New Artist', 'Ambient'));
+  s = await call(U.henri, 'admin_redraw');
+  assert.equal(s.current.album.title, 'Fresh');
+});
+
+const failed = results.filter((ok) => !ok).length;
+console.log(`\n${results.length - failed} passed, ${failed} failed\n`);
+process.exit(failed ? 1 : 0);

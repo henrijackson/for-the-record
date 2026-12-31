@@ -1,0 +1,716 @@
+-- For the Record: database setup for Supabase.
+--
+-- Paste this whole file into Supabase → SQL Editor → New query → Run.
+-- It's safe to run again after an update: tables are only created if they're missing,
+-- and every function is replaced with its latest version.
+--
+-- How it fits together: the app never reads or writes the tables directly. It calls the
+-- functions in the "App functions" section, which check who is asking and hide what isn't
+-- theirs to see yet: other people's reviews before the reveal, and who suggested what.
+-- A timer runs public.tick() every 5 minutes to change weeks on Sunday at 11pm New York
+-- time. The app also runs it whenever someone opens it, so weeks still change if the
+-- timer is ever off.
+
+-- =====================================================================
+-- Tables
+-- =====================================================================
+
+create table if not exists public.club (
+  id int primary key default 1 check (id = 1),
+  name text not null default 'For the Record',
+  time_zone text not null default 'America/New_York',
+  -- When week 1 starts. Every later week starts 7 days later at the same local time.
+  first_week_starts timestamptz not null default '2027-01-03 23:00:00 America/New_York',
+  max_members int not null default 6 check (max_members between 1 and 50)
+);
+insert into public.club (id) values (1) on conflict (id) do nothing;
+
+create table if not exists public.members (
+  user_id uuid primary key references auth.users(id) on delete cascade,
+  display_name text not null check (char_length(display_name) between 1 and 30),
+  is_admin boolean not null default false,
+  time_zone text not null default 'America/New_York' check (char_length(time_zone) between 1 and 64),
+  joined_at timestamptz not null default now()
+);
+
+create table if not exists public.albums (
+  id uuid primary key default gen_random_uuid(),
+  title text not null check (char_length(title) between 1 and 200),
+  artist text not null check (char_length(artist) between 1 and 200),
+  year int check (year between 1800 and 2100),
+  genre text not null default '' check (char_length(genre) <= 60),
+  country text not null default '' check (char_length(country) <= 60),
+  language text not null default '' check (char_length(language) <= 60),
+  cover_url text not null default '' check (cover_url = '' or (cover_url ~ '^https://' and char_length(cover_url) <= 500)),
+  spotify_id text check (spotify_id ~ '^[A-Za-z0-9]{22}$'),
+  apple_id bigint,
+  track_count int check (track_count between 0 and 1000),
+  duration_ms int check (duration_ms >= 0),
+  tracks jsonb not null default '[]'::jsonb check (jsonb_typeof(tracks) = 'array'),
+  pitch text not null default '' check (char_length(pitch) <= 200),
+  suggested_by uuid references auth.users(id) on delete set null,
+  created_at timestamptz not null default now()
+);
+create unique index if not exists albums_spotify_id_key on public.albums (spotify_id);
+create unique index if not exists albums_apple_id_key on public.albums (apple_id);
+
+-- One row per week that has started. The id is the week number (week 1, 2, 3...).
+create table if not exists public.weeks (
+  id int primary key check (id >= 1),
+  starts_at timestamptz not null unique,
+  ends_at timestamptz not null,
+  album_id uuid unique references public.albums(id) on delete restrict,
+  chosen_by text not null default 'draw' check (chosen_by in ('draw', 'lock', 'redraw', 'paused', 'empty')),
+  revealed_at timestamptz,
+  created_at timestamptz not null default now(),
+  check (ends_at > starts_at)
+);
+
+-- An album someone locked in for a future week. One lock per person, one per week.
+create table if not exists public.locks (
+  starts_on date primary key,
+  album_id uuid not null unique references public.albums(id) on delete cascade,
+  locked_by uuid not null unique references auth.users(id) on delete cascade,
+  created_at timestamptz not null default now()
+);
+
+-- Future weeks the club is taking off.
+create table if not exists public.paused_weeks (
+  starts_on date primary key,
+  created_at timestamptz not null default now()
+);
+
+-- "I've heard it" labels on albums in the pool.
+create table if not exists public.heard (
+  album_id uuid not null references public.albums(id) on delete cascade,
+  user_id uuid not null references auth.users(id) on delete cascade,
+  created_at timestamptz not null default now(),
+  primary key (album_id, user_id)
+);
+
+create table if not exists public.reviews (
+  week_id int not null references public.weeks(id) on delete cascade,
+  user_id uuid not null references auth.users(id) on delete cascade,
+  score numeric(3,1) check (score between 0 and 10),
+  favorite_track text not null default '' check (char_length(favorite_track) <= 200),
+  would_relisten boolean,
+  body text not null default '' check (char_length(body) <= 5000),
+  submitted_at timestamptz,          -- null while it's still a draft
+  is_late boolean not null default false,
+  updated_at timestamptz not null default now(),
+  primary key (week_id, user_id),
+  check (submitted_at is null or score is not null)
+);
+
+-- =====================================================================
+-- Time helpers
+-- =====================================================================
+
+-- The current time. Tests and the local demo set app.now to move the clock.
+create or replace function public.clock() returns timestamptz
+language sql stable set search_path = public, pg_temp as $$
+  select coalesce(nullif(current_setting('app.now', true), '')::timestamptz, now())
+$$;
+
+-- The local date (in the club's time zone) week 1 starts on.
+create or replace function public.first_week_on() returns date
+language sql stable set search_path = public, pg_temp as $$
+  select (first_week_starts at time zone time_zone)::date from club where id = 1
+$$;
+
+-- The moment the week that begins on local date d starts.
+create or replace function public.week_start_at(d date) returns timestamptz
+language sql stable set search_path = public, pg_temp as $$
+  select (d + (first_week_starts at time zone time_zone)::time) at time zone time_zone from club where id = 1
+$$;
+
+-- Week number <-> the local date that week begins on.
+create or replace function public.week_on(n int) returns date
+language sql stable set search_path = public, pg_temp as $$
+  select first_week_on() + (n - 1) * 7
+$$;
+
+create or replace function public.week_no(d date) returns int
+language sql stable set search_path = public, pg_temp as $$
+  select (d - first_week_on()) / 7 + 1
+$$;
+
+-- Number of the week running at time t (0 before week 1). Counts in local wall-clock time,
+-- so daylight saving changes don't shift the Sunday changeover.
+create or replace function public.week_no_at(t timestamptz) returns int
+language sql stable set search_path = public, pg_temp as $$
+  select case when t < c.first_week_starts then 0
+    else floor(extract(epoch from ((t at time zone c.time_zone) - (c.first_week_starts at time zone c.time_zone))) / 604800)::int + 1
+  end
+  from club c where c.id = 1
+$$;
+
+-- =====================================================================
+-- JSON builders (what the app gets to see)
+-- =====================================================================
+
+create or replace function public.album_json(a public.albums, p_full boolean default false) returns jsonb
+language sql stable set search_path = public, pg_temp as $$
+  select jsonb_build_object(
+    'id', a.id, 'title', a.title, 'artist', a.artist, 'year', a.year, 'genre', a.genre,
+    'country', a.country, 'language', a.language, 'cover_url', a.cover_url,
+    'spotify_id', a.spotify_id,
+    'spotify_url', case when a.spotify_id is null then null else 'https://open.spotify.com/album/' || a.spotify_id end,
+    'apple_id', a.apple_id, 'track_count', a.track_count, 'duration_ms', a.duration_ms,
+    'pitch', a.pitch, 'created_at', a.created_at)
+  || case when p_full then jsonb_build_object('tracks', a.tracks) else '{}'::jsonb end
+$$;
+
+create or replace function public.review_json(r public.reviews) returns jsonb
+language sql stable set search_path = public, pg_temp as $$
+  select jsonb_build_object(
+    'user_id', r.user_id, 'score', r.score, 'favorite_track', r.favorite_track,
+    'would_relisten', r.would_relisten, 'body', r.body, 'submitted_at', r.submitted_at,
+    'is_late', r.is_late, 'updated_at', r.updated_at)
+$$;
+
+-- Albums waiting to be played. Nobody's name is attached: you only see which ones are yours,
+-- and which week you locked one in for. Other people's locks stay a surprise.
+create or replace function public.pool_json() returns jsonb
+language sql stable security definer set search_path = public, pg_temp as $$
+  select coalesce(jsonb_agg(album_json(a) || jsonb_build_object(
+      'mine', coalesce(a.suggested_by = auth.uid(), false),
+      'heard_by', (select coalesce(jsonb_agg(m.display_name order by m.joined_at), '[]'::jsonb)
+                     from heard h join members m on m.user_id = h.user_id where h.album_id = a.id),
+      'heard_by_me', exists (select 1 from heard h where h.album_id = a.id and h.user_id = auth.uid()),
+      'locked_on', case when l.locked_by = auth.uid() then l.starts_on end,
+      'locked_week', case when l.locked_by = auth.uid() then week_no(l.starts_on) end,
+      'locked_by_me', coalesce(l.locked_by = auth.uid(), false)
+    ) order by a.created_at desc), '[]'::jsonb)
+  from albums a
+  left join locks l on l.album_id = a.id
+  where not exists (select 1 from weeks w where w.album_id = a.id)
+$$;
+
+-- One week as the caller may see it: reviews and the suggester only after the reveal.
+create or replace function public.week_json(p_week int) returns jsonb
+language plpgsql stable security definer set search_path = public, pg_temp as $$
+declare
+  v_me uuid := auth.uid();
+  v_week weeks;
+  v_album albums;
+  v_revealed boolean;
+begin
+  select * into v_week from weeks where id = p_week;
+  if not found then return null; end if;
+  v_revealed := v_week.revealed_at is not null;
+  if v_week.album_id is not null then
+    select * into v_album from albums where id = v_week.album_id;
+  end if;
+  return jsonb_build_object(
+    'id', v_week.id,
+    'starts_at', v_week.starts_at,
+    'ends_at', v_week.ends_at,
+    'revealed_at', v_week.revealed_at,
+    'chosen_by', v_week.chosen_by,
+    'album', case when v_week.album_id is null then null else album_json(v_album, true) end,
+    'suggested_by_me', coalesce(v_album.suggested_by = v_me, false),
+    'suggester', case when v_revealed and v_album.suggested_by is not null then
+        (select jsonb_build_object('user_id', m.user_id, 'name', m.display_name)
+           from members m where m.user_id = v_album.suggested_by) end,
+    'progress', (select coalesce(jsonb_agg(jsonb_build_object(
+          'user_id', m.user_id, 'name', m.display_name,
+          'submitted', r.submitted_at is not null) order by m.joined_at), '[]'::jsonb)
+        from members m left join reviews r on r.week_id = v_week.id and r.user_id = m.user_id),
+    'my_review', (select review_json(r) from reviews r where r.week_id = v_week.id and r.user_id = v_me),
+    'reviews', case when v_revealed then
+        (select coalesce(jsonb_agg(review_json(r) || jsonb_build_object('name', m.display_name)
+            order by r.score desc, r.submitted_at), '[]'::jsonb)
+           from reviews r join members m on m.user_id = r.user_id
+          where r.week_id = v_week.id and r.submitted_at is not null) end,
+    'average', case when v_revealed then
+        (select round(avg(r.score), 1) from reviews r
+          where r.week_id = v_week.id and r.submitted_at is not null) end
+  );
+end $$;
+
+-- =====================================================================
+-- The weekly cycle
+-- =====================================================================
+
+-- Pick a random album from the pool, avoiding last week's suggester and genre.
+-- If that rules everything out it drops the genre rule first, then the suggester rule.
+create or replace function public.draw_album(p_week int, p_exclude uuid default null) returns uuid
+language plpgsql volatile security definer set search_path = public, pg_temp as $$
+declare
+  v_prev_by uuid;
+  v_prev_genre text;
+  v_pick uuid;
+begin
+  select a.suggested_by, lower(btrim(a.genre)) into v_prev_by, v_prev_genre
+    from weeks w join albums a on a.id = w.album_id
+   where w.id < p_week
+   order by w.id desc limit 1;
+
+  select a.id into v_pick
+    from albums a
+   where not exists (select 1 from weeks w where w.album_id = a.id)
+     and not exists (select 1 from locks l where l.album_id = a.id)
+     and a.id is distinct from p_exclude
+   order by
+     case
+       when (v_prev_by is null or a.suggested_by is distinct from v_prev_by)
+        and (coalesce(v_prev_genre, '') = '' or lower(btrim(a.genre)) <> v_prev_genre) then 0
+       when v_prev_by is null or a.suggested_by is distinct from v_prev_by then 1
+       else 2
+     end,
+     random()
+   limit 1;
+  return v_pick;
+end $$;
+
+create or replace function public.open_week(p_week int) returns void
+language plpgsql volatile security definer set search_path = public, pg_temp as $$
+declare
+  v_on date := week_on(p_week);
+  v_lock locks;
+  v_pick uuid;
+  v_how text;
+begin
+  if exists (select 1 from weeks where id = p_week) then return; end if;
+  if exists (select 1 from paused_weeks where starts_on = v_on) then
+    v_pick := null;
+    v_how := 'paused';
+  else
+    select * into v_lock from locks where starts_on = v_on;
+    if found then
+      v_pick := v_lock.album_id;
+      v_how := 'lock';
+      delete from locks where starts_on = v_on;
+    else
+      v_pick := draw_album(p_week);
+      v_how := case when v_pick is null then 'empty' else 'draw' end;
+    end if;
+  end if;
+  insert into weeks (id, starts_at, ends_at, album_id, chosen_by)
+  values (p_week, week_start_at(v_on), week_start_at(v_on + 7), v_pick, v_how)
+  on conflict (id) do nothing;
+end $$;
+
+-- Reveal every week whose deadline has passed, and open the week that's running now.
+-- Weeks nobody was around for are skipped rather than drawn.
+create or replace function public.tick() returns void
+language plpgsql volatile security definer set search_path = public, pg_temp as $$
+declare
+  v_now timestamptz := clock();
+  v_no int := week_no_at(v_now);
+begin
+  if v_no < 1 then return; end if;
+  if exists (select 1 from weeks where id = v_no)
+     and not exists (select 1 from weeks where revealed_at is null and ends_at <= v_now) then
+    return;
+  end if;
+  perform pg_advisory_xact_lock(hashtext('for-the-record-tick'));
+  update weeks set revealed_at = ends_at where revealed_at is null and ends_at <= v_now;
+  if not exists (select 1 from weeks where id = v_no) then
+    perform open_week(v_no);
+  end if;
+end $$;
+
+-- =====================================================================
+-- App functions (the only ones the app can call)
+-- =====================================================================
+
+create or replace function public.require_member() returns public.members
+language plpgsql stable security definer set search_path = public, pg_temp as $$
+declare v_member members;
+begin
+  if auth.uid() is null then raise exception 'Please sign in first.'; end if;
+  select * into v_member from members where user_id = auth.uid();
+  if not found then raise exception 'You''re not in the club yet.'; end if;
+  return v_member;
+end $$;
+
+create or replace function public.require_admin() returns public.members
+language plpgsql stable security definer set search_path = public, pg_temp as $$
+declare v_member members := require_member();
+begin
+  if not v_member.is_admin then raise exception 'Only the club admin can do that.'; end if;
+  return v_member;
+end $$;
+
+create or replace function public.check_album_text(p jsonb) returns void
+language plpgsql immutable set search_path = public, pg_temp as $$
+begin
+  if char_length(coalesce(p->>'pitch', '')) > 200 then raise exception 'Keep the pitch to 200 characters or fewer.'; end if;
+  if char_length(coalesce(p->>'genre', '')) > 60 then raise exception 'Keep the genre to 60 characters or fewer.'; end if;
+  if char_length(coalesce(p->>'country', '')) > 60 then raise exception 'Keep the country to 60 characters or fewer.'; end if;
+  if char_length(coalesce(p->>'language', '')) > 60 then raise exception 'Keep the language to 60 characters or fewer.'; end if;
+end $$;
+
+-- Everything the app shows, in one call.
+create or replace function public.get_state() returns jsonb
+language plpgsql volatile security definer set search_path = public, pg_temp as $$
+declare
+  v_me uuid := auth.uid();
+  v_member members;
+  v_club club;
+  v_now timestamptz;
+  v_no int;
+  v_cur int;
+  v_prev int;
+begin
+  if v_me is null then raise exception 'Please sign in first.'; end if;
+  perform tick();
+  v_now := clock();
+  select * into v_club from club where id = 1;
+  select * into v_member from members where user_id = v_me;
+  if not found then
+    return jsonb_build_object(
+      'joined', false,
+      'club', jsonb_build_object('name', v_club.name),
+      'member_count', (select count(*) from members),
+      'full', (select count(*) from members) >= v_club.max_members);
+  end if;
+  v_no := greatest(week_no_at(v_now), 0);
+  select max(id) into v_cur from weeks where starts_at <= v_now;
+  select max(id) into v_prev from weeks where id < v_cur;
+  return jsonb_build_object(
+    'joined', true,
+    'now', v_now,
+    'club', jsonb_build_object('name', v_club.name, 'time_zone', v_club.time_zone,
+                               'first_week_starts', v_club.first_week_starts),
+    'me', jsonb_build_object('user_id', v_member.user_id, 'name', v_member.display_name,
+                             'is_admin', v_member.is_admin, 'time_zone', v_member.time_zone),
+    'members', (select jsonb_agg(jsonb_build_object('user_id', m.user_id, 'name', m.display_name,
+                                                    'is_admin', m.is_admin) order by m.joined_at)
+                  from members m),
+    'current', week_json(v_cur),
+    'previous', week_json(v_prev),
+    'next_week_starts', week_start_at(week_on(v_no + 1)),
+    'pool', pool_json(),
+    'upcoming', (select jsonb_agg(jsonb_build_object(
+          'week', n, 'starts_on', week_on(n), 'starts_at', week_start_at(week_on(n)),
+          'locked', exists (select 1 from locks l where l.starts_on = week_on(n)),
+          'paused', exists (select 1 from paused_weeks p where p.starts_on = week_on(n)))
+          order by n)
+        from generate_series(v_no + 1, v_no + 12) as n)
+  );
+end $$;
+
+-- Join the club (the first person to join becomes the admin), or update your name.
+create or replace function public.join_club(p_name text, p_time_zone text default null) returns jsonb
+language plpgsql volatile security definer set search_path = public, pg_temp as $$
+declare
+  v_me uuid := auth.uid();
+  v_name text := btrim(coalesce(p_name, ''));
+  v_tz text := btrim(coalesce(p_time_zone, ''));
+  v_count int;
+  v_max int;
+begin
+  if v_me is null then raise exception 'Please sign in first.'; end if;
+  if v_name = '' then raise exception 'Enter your name.'; end if;
+  if char_length(v_name) > 30 then raise exception 'Keep your name to 30 characters or fewer.'; end if;
+  if v_tz = '' or not exists (select 1 from pg_timezone_names where name = v_tz) then v_tz := null; end if;
+  perform pg_advisory_xact_lock(hashtext('for-the-record-join'));
+  if exists (select 1 from members where lower(display_name) = lower(v_name) and user_id <> v_me) then
+    raise exception 'Someone in the club already goes by %. Try another name.', v_name;
+  end if;
+  if exists (select 1 from members where user_id = v_me) then
+    update members set display_name = v_name, time_zone = coalesce(v_tz, time_zone) where user_id = v_me;
+  else
+    select count(*) into v_count from members;
+    select max_members into v_max from club where id = 1;
+    if v_count >= v_max then raise exception 'The club is full.'; end if;
+    insert into members (user_id, display_name, is_admin, time_zone)
+    values (v_me, v_name, v_count = 0, coalesce(v_tz, 'America/New_York'));
+  end if;
+  return get_state();
+end $$;
+
+create or replace function public.suggest_album(p jsonb) returns jsonb
+language plpgsql volatile security definer set search_path = public, pg_temp as $$
+declare
+  v_member members := require_member();
+  v_title text := btrim(coalesce(p->>'title', ''));
+  v_artist text := btrim(coalesce(p->>'artist', ''));
+  v_spotify text := nullif(btrim(coalesce(p->>'spotify_id', '')), '');
+  v_cover text := btrim(coalesce(p->>'cover_url', ''));
+  v_year int;
+  v_apple bigint;
+  v_track_count int;
+  v_duration int;
+  v_played int;
+begin
+  if v_title = '' or v_artist = '' then raise exception 'An album needs a title and an artist.'; end if;
+  if char_length(v_title) > 200 or char_length(v_artist) > 200 then raise exception 'That title or artist name is too long.'; end if;
+  begin
+    v_year := nullif(p->>'year', '')::int;
+    v_apple := nullif(p->>'apple_id', '')::bigint;
+    v_track_count := nullif(p->>'track_count', '')::int;
+    v_duration := nullif(p->>'duration_ms', '')::int;
+  exception when others then
+    raise exception 'Some of the album details aren''t valid numbers.';
+  end;
+  if v_year is not null and (v_year < 1800 or v_year > 2100) then raise exception 'That year doesn''t look right.'; end if;
+  if v_spotify is not null and v_spotify !~ '^[A-Za-z0-9]{22}$' then raise exception 'That doesn''t look like a Spotify album link.'; end if;
+  if v_cover !~ '^https://' then v_cover := ''; end if;
+  perform check_album_text(p);
+
+  select w.id into v_played
+    from albums a join weeks w on w.album_id = a.id
+   where (v_spotify is not null and a.spotify_id = v_spotify)
+      or (v_apple is not null and a.apple_id = v_apple)
+      or (lower(a.title) = lower(v_title) and lower(a.artist) = lower(v_artist) and a.year is not distinct from v_year)
+   limit 1;
+  if v_played is not null then raise exception 'The club already listened to that one, in week %.', v_played; end if;
+  if exists (select 1 from albums a
+              where (v_spotify is not null and a.spotify_id = v_spotify)
+                 or (v_apple is not null and a.apple_id = v_apple)
+                 or (lower(a.title) = lower(v_title) and lower(a.artist) = lower(v_artist) and a.year is not distinct from v_year)) then
+    raise exception 'That album is already in the pool.';
+  end if;
+
+  insert into albums (title, artist, year, genre, country, language, cover_url, spotify_id, apple_id,
+                      track_count, duration_ms, tracks, pitch, suggested_by)
+  values (v_title, v_artist, v_year,
+          btrim(coalesce(p->>'genre', '')), btrim(coalesce(p->>'country', '')), btrim(coalesce(p->>'language', '')),
+          left(v_cover, 500), v_spotify, v_apple, v_track_count, v_duration,
+          case when jsonb_typeof(p->'tracks') = 'array' then p->'tracks' else '[]'::jsonb end,
+          btrim(coalesce(p->>'pitch', '')), v_member.user_id);
+  return get_state();
+end $$;
+
+-- Whoever suggested an album can edit its details while it's in the pool; the admin always can.
+create or replace function public.update_album(p_album uuid, p jsonb) returns jsonb
+language plpgsql volatile security definer set search_path = public, pg_temp as $$
+declare
+  v_member members := require_member();
+  v_album albums;
+  v_spotify text;
+begin
+  select * into v_album from albums where id = p_album;
+  if not found then raise exception 'That album isn''t in the pool any more.'; end if;
+  if not v_member.is_admin then
+    if v_album.suggested_by is distinct from v_member.user_id then
+      raise exception 'Only whoever suggested it, or the admin, can edit it.';
+    end if;
+    if exists (select 1 from weeks where album_id = p_album) then
+      raise exception 'It''s been played, so only the admin can edit it now.';
+    end if;
+  end if;
+  if p ? 'spotify_id' then
+    v_spotify := nullif(btrim(coalesce(p->>'spotify_id', '')), '');
+    if v_spotify is not null and v_spotify !~ '^[A-Za-z0-9]{22}$' then
+      raise exception 'That doesn''t look like a Spotify album link.';
+    end if;
+    if v_spotify is not null and exists (select 1 from albums where spotify_id = v_spotify and id <> p_album) then
+      raise exception 'Another album already has that Spotify link.';
+    end if;
+  end if;
+  perform check_album_text(p);
+  update albums set
+    genre = case when p ? 'genre' then btrim(coalesce(p->>'genre', '')) else genre end,
+    country = case when p ? 'country' then btrim(coalesce(p->>'country', '')) else country end,
+    language = case when p ? 'language' then btrim(coalesce(p->>'language', '')) else language end,
+    pitch = case when p ? 'pitch' then btrim(coalesce(p->>'pitch', '')) else pitch end,
+    spotify_id = case when p ? 'spotify_id' then v_spotify else spotify_id end
+  where id = p_album;
+  return get_state();
+end $$;
+
+create or replace function public.remove_album(p_album uuid) returns jsonb
+language plpgsql volatile security definer set search_path = public, pg_temp as $$
+declare v_admin members := require_admin();
+begin
+  if exists (select 1 from weeks where album_id = p_album) then
+    raise exception 'Albums the club has listened to stay in the catalogue.';
+  end if;
+  delete from albums where id = p_album;
+  return get_state();
+end $$;
+
+create or replace function public.set_heard(p_album uuid, p_heard boolean) returns jsonb
+language plpgsql volatile security definer set search_path = public, pg_temp as $$
+declare v_member members := require_member();
+begin
+  if not exists (select 1 from albums where id = p_album) then
+    raise exception 'That album isn''t in the pool any more.';
+  end if;
+  if p_heard then
+    insert into heard (album_id, user_id) values (p_album, v_member.user_id) on conflict do nothing;
+  else
+    delete from heard where album_id = p_album and user_id = v_member.user_id;
+  end if;
+  return get_state();
+end $$;
+
+create or replace function public.lock_album(p_album uuid, p_starts_on date) returns jsonb
+language plpgsql volatile security definer set search_path = public, pg_temp as $$
+declare
+  v_member members := require_member();
+  v_no int;
+  v_now_no int;
+begin
+  perform tick();
+  v_now_no := greatest(week_no_at(clock()), 0);
+  v_no := week_no(p_starts_on);
+  if p_starts_on is null or week_on(v_no) <> p_starts_on then raise exception 'Pick one of the listed weeks.'; end if;
+  if v_no <= v_now_no then raise exception 'That week has already started.'; end if;
+  if v_no > v_now_no + 26 then raise exception 'You can lock up to 26 weeks ahead.'; end if;
+  if not exists (select 1 from albums where id = p_album) then raise exception 'That album isn''t in the pool any more.'; end if;
+  if exists (select 1 from weeks where album_id = p_album) then raise exception 'The club has already listened to that one.'; end if;
+  if exists (select 1 from paused_weeks where starts_on = p_starts_on) then raise exception 'The club is taking that week off.'; end if;
+  if exists (select 1 from locks where locked_by = v_member.user_id) then
+    raise exception 'You already have a week locked. Cancel that lock to use it on something else.';
+  end if;
+  if exists (select 1 from locks where album_id = p_album) then raise exception 'That album is already locked in for another week.'; end if;
+  if exists (select 1 from locks where starts_on = p_starts_on) then raise exception 'Someone already locked that week.'; end if;
+  insert into locks (starts_on, album_id, locked_by) values (p_starts_on, p_album, v_member.user_id);
+  return get_state();
+end $$;
+
+create or replace function public.cancel_lock() returns jsonb
+language plpgsql volatile security definer set search_path = public, pg_temp as $$
+declare v_member members := require_member();
+begin
+  delete from locks where locked_by = v_member.user_id;
+  return get_state();
+end $$;
+
+-- Save a draft, or put it on the record (p_submit). Editable until the reveal.
+-- After the reveal, anyone who hadn't submitted can still add a review; it's marked late.
+create or replace function public.save_review(
+  p_week int, p_score numeric, p_favorite_track text, p_would_relisten boolean, p_body text, p_submit boolean
+) returns jsonb
+language plpgsql volatile security definer set search_path = public, pg_temp as $$
+declare
+  v_member members := require_member();
+  v_now timestamptz;
+  v_week weeks;
+  v_old reviews;
+  v_late boolean := false;
+  v_score numeric := round(p_score, 1);
+  v_submit boolean := coalesce(p_submit, false);
+begin
+  perform tick();
+  perform pg_advisory_xact_lock(hashtext('for-the-record-review'));
+  v_now := clock();
+  select * into v_week from weeks where id = p_week;
+  if not found or v_week.album_id is null then raise exception 'There''s no album to review that week.'; end if;
+  if v_week.starts_at > v_now then raise exception 'That week hasn''t started yet.'; end if;
+  select * into v_old from reviews where week_id = p_week and user_id = v_member.user_id;
+  if v_week.revealed_at is not null then
+    if v_old.submitted_at is not null then raise exception 'Reviews are locked once they''re revealed.'; end if;
+    v_late := true;
+  end if;
+  if v_score is not null and (v_score < 0 or v_score > 10) then raise exception 'Scores go from 0.0 to 10.0.'; end if;
+  if v_score is null and (v_submit or v_old.submitted_at is not null) then
+    raise exception 'Add a score before putting it on the record.';
+  end if;
+  if char_length(coalesce(p_body, '')) > 5000 then raise exception 'Keep your review under 5,000 characters.'; end if;
+
+  insert into reviews as rv (week_id, user_id, score, favorite_track, would_relisten, body, submitted_at, is_late, updated_at)
+  values (p_week, v_member.user_id, v_score, left(btrim(coalesce(p_favorite_track, '')), 200), p_would_relisten,
+          coalesce(p_body, ''), case when v_submit then v_now end, v_late and v_submit, v_now)
+  on conflict (week_id, user_id) do update set
+    score = excluded.score,
+    favorite_track = excluded.favorite_track,
+    would_relisten = excluded.would_relisten,
+    body = excluded.body,
+    updated_at = excluded.updated_at,
+    submitted_at = coalesce(rv.submitted_at, excluded.submitted_at),
+    is_late = rv.is_late or excluded.is_late;
+
+  -- Everyone's in: reveal now instead of waiting for Sunday.
+  if v_submit and not v_late and (select count(*) from members) >= 2 and not exists (
+      select 1 from members m where not exists (
+        select 1 from reviews r where r.week_id = p_week and r.user_id = m.user_id and r.submitted_at is not null)) then
+    update weeks set revealed_at = v_now where id = p_week and revealed_at is null;
+  end if;
+  return get_state();
+end $$;
+
+-- Admin: swap this week's album for another random one (only before anyone has submitted).
+create or replace function public.admin_redraw() returns jsonb
+language plpgsql volatile security definer set search_path = public, pg_temp as $$
+declare
+  v_admin members := require_admin();
+  v_no int;
+  v_week weeks;
+  v_pick uuid;
+begin
+  perform tick();
+  v_no := week_no_at(clock());
+  select * into v_week from weeks where id = v_no;
+  if not found then raise exception 'The first week hasn''t started yet.'; end if;
+  if v_week.revealed_at is not null then raise exception 'This week''s reviews are already revealed.'; end if;
+  if exists (select 1 from reviews where week_id = v_no and submitted_at is not null) then
+    raise exception 'Someone already put this album on the record, so it can''t be swapped.';
+  end if;
+  v_pick := draw_album(v_no, v_week.album_id);
+  if v_pick is null then raise exception 'There''s nothing else in the pool to draw.'; end if;
+  delete from reviews where week_id = v_no;
+  update weeks set album_id = v_pick, chosen_by = 'redraw' where id = v_no;
+  return get_state();
+end $$;
+
+-- Admin: take a future week off (no album), or put it back.
+create or replace function public.admin_set_paused(p_starts_on date, p_paused boolean) returns jsonb
+language plpgsql volatile security definer set search_path = public, pg_temp as $$
+declare
+  v_admin members := require_admin();
+  v_no int;
+begin
+  perform tick();
+  v_no := week_no(p_starts_on);
+  if p_starts_on is null or week_on(v_no) <> p_starts_on then raise exception 'Pick one of the listed weeks.'; end if;
+  if v_no <= greatest(week_no_at(clock()), 0) then raise exception 'That week has already started.'; end if;
+  if p_paused then
+    delete from locks where starts_on = p_starts_on;
+    insert into paused_weeks (starts_on) values (p_starts_on) on conflict do nothing;
+  else
+    delete from paused_weeks where starts_on = p_starts_on;
+  end if;
+  return get_state();
+end $$;
+
+-- =====================================================================
+-- Permissions: no direct table access; the app may only call the functions above.
+-- =====================================================================
+
+alter table public.club enable row level security;
+alter table public.members enable row level security;
+alter table public.albums enable row level security;
+alter table public.weeks enable row level security;
+alter table public.locks enable row level security;
+alter table public.paused_weeks enable row level security;
+alter table public.heard enable row level security;
+alter table public.reviews enable row level security;
+
+revoke all on table public.club, public.members, public.albums, public.weeks, public.locks,
+  public.paused_weeks, public.heard, public.reviews from anon, authenticated;
+
+revoke execute on all functions in schema public from public, anon, authenticated;
+grant execute on function
+  public.get_state(),
+  public.tick(),
+  public.join_club(text, text),
+  public.suggest_album(jsonb),
+  public.update_album(uuid, jsonb),
+  public.remove_album(uuid),
+  public.set_heard(uuid, boolean),
+  public.lock_album(uuid, date),
+  public.cancel_lock(),
+  public.save_review(int, numeric, text, boolean, text, boolean),
+  public.admin_redraw(),
+  public.admin_set_paused(date, boolean)
+to authenticated;
+
+-- =====================================================================
+-- Timer: change weeks on time even when nobody has the app open.
+-- =====================================================================
+
+do $timer$
+begin
+  create extension if not exists pg_cron with schema pg_catalog;
+  perform cron.schedule('for-the-record-tick', '*/5 * * * *', 'select public.tick()');
+exception when others then
+  raise notice 'Skipped the 5-minute timer (%). Weeks will still change whenever someone opens the app.', sqlerrm;
+end
+$timer$;
