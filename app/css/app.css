@@ -251,6 +251,17 @@ b { font-weight: 600; }
 .seal.on { border: 1px solid var(--accent); color: var(--accent); }
 
 .status { display: grid; gap: 16px; }
+
+.push-card { display: grid; grid-template-columns: auto 1fr; gap: 14px; align-items: start; }
+.push-card h2 { margin-bottom: 4px; font-family: var(--serif); font-size: 19px; font-weight: 600; letter-spacing: -0.01em; }
+.push-card .row-actions { margin-top: 12px; }
+.push-card .row-actions .btn { flex: 0 1 auto; }
+.push-icon {
+  display: grid; place-items: center; width: 40px; height: 40px; border-radius: 50%;
+  background: color-mix(in srgb, var(--accent) 18%, transparent); color: var(--accent);
+}
+.push-icon .i { width: 20px; height: 20px; }
+.notify-on { margin-top: 12px; }
 .due-when { margin-top: 2px; font-family: var(--serif); font-size: 24px; font-weight: 600; }
 .due-left { color: var(--accent); font-size: 14.5px; font-weight: 600; }
 .chips { display: flex; flex-wrap: wrap; gap: 8px; margin: 8px 0 0; padding: 0; list-style: none; }

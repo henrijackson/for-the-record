@@ -33,6 +33,13 @@ function shade(dx, dy, R, size, { background, grooves }) {
   return [...c, 1];
 }
 
+// Android's status-bar badge: a white record shape on transparent (Android only uses its outline).
+function badgeShade(dx, dy, R) {
+  const r = Math.hypot(dx, dy) / R;
+  if (r > 1 || r < 0.1 || (r > 0.36 && r < 0.46)) return [0, 0, 0, 0];
+  return [255, 255, 255, 1];
+}
+
 function draw(size, opts) {
   const S = 4; // samples per pixel side, for smooth edges
   const R = opts.radius * size;
@@ -43,7 +50,7 @@ function draw(size, opts) {
       let r = 0, g = 0, b = 0, a = 0;
       for (let sy = 0; sy < S; sy++) {
         for (let sx = 0; sx < S; sx++) {
-          const [cr, cg, cb, ca] = shade(x + (sx + 0.5) / S - c, y + (sy + 0.5) / S - c, R, size, opts);
+          const [cr, cg, cb, ca] = (opts.shader || shade)(x + (sx + 0.5) / S - c, y + (sy + 0.5) / S - c, R, size, opts);
           r += cr * ca; g += cg * ca; b += cb * ca; a += ca;
         }
       }
@@ -99,6 +106,7 @@ const icons = [
   ['icon-maskable-512.png', 512, { radius: 0.36, background: BG, grooves: true }],
   ['apple-touch-icon.png', 180, { radius: 0.41, background: BG, grooves: true }],
   ['favicon-32.png', 32, { radius: 0.48, background: null, grooves: false }],
+  ['badge-96.png', 96, { radius: 0.44, shader: badgeShade }],
 ];
 
 await mkdir(OUT, { recursive: true });

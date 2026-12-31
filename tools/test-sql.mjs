@@ -477,6 +477,111 @@ await step('records tables and helpers are locked away', async () => {
   await fails(U.eve, 'get_records', {}, /not in the club/);
 });
 
+// --- Phone notifications ---------------------------------------------------------------------
+const pushKeys = (n) => ({ endpoint: 'https://push.example.com/' + n, p256dh: 'B' + 'x'.repeat(86), auth: 'a'.repeat(22) });
+const outbox = (where = 'true') => sql(
+  'select o.id, o.kind, o.week_id, o.title, o.body, o.send_after, o.sent_at, m.display_name as name ' +
+  'from push_outbox o join members m on m.user_id = o.user_id where ' + where + ' order by o.id');
+const asSender = async (q) => {
+  await db.exec("set app.now = '" + now + "'; set role service_role;");
+  try { return (await db.query(q)).rows; } finally { await db.exec('reset role;'); }
+};
+
+await step('turning notifications on: members only, sane keys, and only the admin says where the sender is', async () => {
+  await fails(U.eve, 'save_push_subscription', { p: pushKeys('eve'), p_sender_url: null }, /not in the club/);
+  await fails(U.ana, 'save_push_subscription', { p: { ...pushKeys('ana'), endpoint: 'http://insecure.example.com' }, p_sender_url: null }, /address/);
+  await fails(U.ana, 'save_push_subscription', { p: { ...pushKeys('ana'), auth: 'short' }, p_sender_url: null }, /key/);
+  let r = await call(U.ana, 'save_push_subscription', { p: pushKeys('ana'), p_sender_url: 'https://abcdefgh.supabase.co/functions/v1/notify' });
+  assert.equal(r.sender, false, 'Ana is not the admin');
+  r = await call(U.henri, 'save_push_subscription', { p: pushKeys('henri'), p_sender_url: 'https://evil.example.com/functions/v1/notify' });
+  assert.equal(r.sender, false, 'not a Supabase function address');
+  r = await call(U.henri, 'save_push_subscription', { p: pushKeys('henri'), p_sender_url: 'https://abcdefgh.supabase.co/functions/v1/notify' });
+  assert.equal(r.sender, true);
+  assert.equal((await call(U.ana, 'get_state')).push_ready, true);
+  await call(U.ben, 'join_club', { p_name: 'Ben', p_time_zone: 'Europe/Paris' }); // Ben moves to Paris
+  await call(U.ben, 'save_push_subscription', { p: pushKeys('ben'), p_sender_url: null });
+  await suggest('cleo', album('Spring One', 'Artist Q', 'Pop'));
+  await suggest('dev', album('Spring Two', 'Artist R', 'Funk'));
+});
+await step('the Sunday changeover queues the new album, held until 8 AM for anyone asleep', async () => {
+  now = et('2027-04-04 23:01');
+  await call(U.cleo, 'get_state');
+  const rows = await outbox("o.kind = 'album'");
+  assert.deepEqual(rows.map((r) => r.name).sort(), ['Ana', 'Ben', 'Henri'], 'only people with notifications on');
+  const henri = rows.find((r) => r.name === 'Henri'); // New York
+  assert.match(henri.title, /^New album: Spring/);
+  assert.match(henri.body, /^Artist [QR]\. Reviews are due Sunday at 11:00 PM\. Last week’s reviews are out too\.$/);
+  assert.equal(new Date(henri.send_after).toISOString(), '2027-04-05T03:01:00.000Z', '11:01 PM in New York: right away');
+  assert.match(rows.find((r) => r.name === 'Ana').body, /Monday at 5:00 AM/, 'Ana is in Berlin');
+  const ben = rows.find((r) => r.name === 'Ben');
+  assert.match(ben.body, /Reviews are due Monday at 5:00 AM\./);
+  assert.equal(new Date(ben.send_after).toISOString(), '2027-04-05T06:00:00.000Z', '5 AM in Paris: wait until 8');
+  await call(U.cleo, 'get_state');
+  assert.equal((await outbox("o.kind = 'album'")).length, 3, 'no doubles');
+});
+await step('an early reveal tells everyone except the last one in', async () => {
+  now = et('2027-04-06 21:30');
+  for (const who of ['ana', 'ben', 'cleo', 'dev']) await call(U[who], 'save_review', rv(14, 7, true));
+  assert.equal((await outbox("o.kind = 'reveal'")).length, 0);
+  await call(U.henri, 'save_review', rv(14, 8, true));
+  const rows = await outbox("o.kind = 'reveal' and o.week_id = 14");
+  assert.deepEqual(rows.map((r) => r.name).sort(), ['Ana', 'Ben']);
+  assert.equal(rows[0].title, 'Everyone’s in');
+  assert.equal(new Date(rows.find((r) => r.name === 'Ben').send_after).toISOString(), '2027-04-07T06:00:00.000Z');
+});
+await step('the last call: 10 AM on the last day before the deadline, only if your review is not in', async () => {
+  now = et('2027-04-11 23:05');
+  const s = await call(U.ana, 'get_state');
+  assert.equal(s.current.id, 15);
+  assert.ok(s.current.album, 'week 15 has an album');
+  await call(U.ana, 'save_review', rv(15, 6, true));
+  now = et('2027-04-18 03:59');
+  await sql('select public.queue_last_calls()');
+  assert.equal((await outbox("o.kind = 'last_call'")).length, 0);
+  now = et('2027-04-18 04:01'); // 10:01 AM in Paris; Ben's deadline there is 5 AM Monday
+  await sql('select public.queue_last_calls()');
+  let rows = await outbox("o.kind = 'last_call'");
+  assert.deepEqual(rows.map((r) => r.name), ['Ben']);
+  assert.match(rows[0].title, /^Last call: Spring/);
+  assert.match(rows[0].body, /^Your review is due Monday at 5:00 AM\./);
+  now = et('2027-04-18 10:01');
+  await sql('select public.queue_last_calls()');
+  await sql('select public.queue_last_calls()');
+  rows = await outbox("o.kind = 'last_call'");
+  assert.deepEqual(rows.map((r) => r.name).sort(), ['Ben', 'Henri'], 'once each, and nothing for Ana');
+  assert.match(rows.find((r) => r.name === 'Henri').body, /due Sunday at 11:00 PM/);
+});
+await step('test notifications: on demand, one at a time', async () => {
+  await fails(U.cleo, 'send_test_push', {}, /Turn on notifications/);
+  await call(U.ana, 'send_test_push');
+  await fails(U.ana, 'send_test_push', {}, /One test at a time/);
+  const tests = await outbox("o.kind = 'test'");
+  assert.deepEqual(tests.map((t) => t.name), ['Ana']);
+});
+await step('the sender collects what is due once, and reports back', async () => {
+  now = et('2027-04-18 10:02');
+  await fails(U.ana, 'push_claim', { p_limit: 5 }, /permission denied/);
+  const [{ r: jobs }] = await asSender('select public.push_claim(100) as r');
+  assert.ok(jobs.length >= 5);
+  assert.ok(jobs.every((j) => j.endpoint && j.p256dh && j.auth && j.title));
+  assert.deepEqual((await asSender('select public.push_claim(100) as r'))[0].r, [], 'each is handed out once');
+  const ids = [...new Set(jobs.map((j) => j.id))].join(',');
+  await asSender("select public.push_done(array[" + ids + "]::bigint[], array['https://push.example.com/ben']::text[], array['https://push.example.com/ana']::text[])");
+  assert.equal((await sql("select count(*)::int as n from push_subscriptions where endpoint like '%/ben'"))[0].n, 0, 'a phone that is gone is forgotten');
+  assert.ok((await sql("select last_ok_at from push_subscriptions where endpoint like '%/ana'"))[0].last_ok_at);
+  assert.equal((await sql('select count(*)::int as n from push_outbox where id in (' + ids + ') and sent_at is null'))[0].n, 0);
+});
+await step('turning notifications off, and the tables stay locked', async () => {
+  await call(U.ana, 'delete_push_subscription', { p_endpoint: 'https://push.example.com/ana' });
+  assert.equal((await sql("select count(*)::int as n from push_subscriptions where endpoint like '%/ana'"))[0].n, 0);
+  await db.exec("set request.jwt.claim.sub = '" + U.ana + "'; set role authenticated;");
+  try {
+    await assert.rejects(db.query('select * from public.push_outbox'), /permission denied/);
+    await assert.rejects(db.query('select * from public.push_subscriptions'), /permission denied/);
+    await assert.rejects(db.query('select public.kick_push()'), /permission denied/);
+  } finally { await db.exec('reset role;'); }
+});
+
 const failed = results.filter((ok) => !ok).length;
 console.log(`\n${results.length - failed} passed, ${failed} failed\n`);
 process.exit(failed ? 1 : 0);

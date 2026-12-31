@@ -12,6 +12,7 @@ import {
   spotifySearch, spotifyLink, findOnSpotify, spotifyAlbumUrl,
 } from './music.js';
 import { coverAccent, setAccent, DEFAULT_ACCENT } from './color.js';
+import { pushStatus, enablePush, disablePush, refreshPush } from './push.js';
 
 const app = {
   backend: null,
@@ -29,6 +30,7 @@ const app = {
   detail: null,        // the album page that's open (get_album_detail)
   logging: null,       // the listen or late review being written on an album page
   weekCache: new Map(), // older weeks opened from Records, for late reviews
+  push: '',            // this phone's notifications: 'on', 'off', 'denied', ... (see push.js)
 };
 const isDemo = () => app.backend?.mode === 'demo';
 const me = () => app.state.me;
@@ -53,6 +55,7 @@ const I = {
   book: svg('<path d="M3 5.5c2.5-1.2 5.5-1.2 9 .7 3.5-1.9 6.5-1.9 9-.7v13c-2.5-1.2-5.5-1.2-9 .7-3.5-1.9-6.5-1.9-9-.7z"/><path d="M12 6.2v13.5"/>'),
   back: svg('<path d="M15 6l-6 6 6 6"/>'),
   ext: svg('<path d="M14 5h5v5M19 5l-8 8M18 14v4a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h4"/>'),
+  bell: svg('<path d="M6 16.5V11a6 6 0 0 1 12 0v5.5l1.5 2h-15z"/><path d="M10 21a2.2 2.2 0 0 0 4 0"/>'),
 };
 
 // ---------------------------------------------------------------------------
@@ -74,7 +77,10 @@ async function boot() {
   app.tab = tabFromHash();
   initSheet();
   bindEvents();
-  if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
+  if ('serviceWorker' in navigator) {
+    navigator.serviceWorker.register('sw.js').catch(() => {});
+    navigator.serviceWorker.addEventListener('message', onWorkerMessage);
+  }
   try {
     app.backend = await createBackend();
   } catch (e) {
@@ -90,12 +96,13 @@ async function boot() {
     const tab = tabFromHash();
     if (app.state?.joined && tab !== app.tab) switchTab(tab);
   });
-  document.addEventListener('visibilitychange', () => { if (!document.hidden) quietRefresh(20_000); });
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) { quietRefresh(20_000); checkPush(); } });
   const session = await app.backend.auth.session().catch(() => null);
   if (!session) return gate('in');
   if (recovering) return gate('reset');
   await load();
   if (app.tab === 'records' && app.state?.joined) loadRecords();
+  checkPush({ refresh: true });
 }
 
 function gate(mode = 'in', note = '') {
@@ -105,7 +112,7 @@ function gate(mode = 'in', note = '') {
   showGate($('#app'), app.backend, afterSignIn, mode, note);
 }
 function afterSignIn(message) {
-  load().then(() => { if (message) toast(message); });
+  load().then(() => { if (message) toast(message); checkPush({ refresh: true }); });
 }
 
 async function load() {
@@ -260,6 +267,7 @@ function viewWeek(s) {
   const prev = s.previous?.album && s.previous.revealed_at ? s.previous : null;
   const fresh = !!prev && now() - Date.parse(prev.revealed_at) < 3 * 864e5;
   return html`
+    ${pushCard()}
     ${fresh ? html`
       <button type="button" class="banner" data-act="goto-reveal" data-week="${prev.id}">
         <span class="banner-k">The reveal is in</span>
@@ -284,7 +292,8 @@ function viewPreseason(s) {
         ? html`There ${n === 1 ? 'is' : 'are'} <b>${plural(n, 'album')}</b> in it so far, and one gets drawn at random for week 1.`
         : 'It’s empty so far. One album gets drawn from it at random for week 1.'}</p>
       <button class="btn primary" type="button" data-act="suggest">${I.plus}Suggest an album</button>
-    </section>`;
+    </section>
+    ${pushCard()}`;
 }
 
 function weekWithAlbum(w, s) {
@@ -1681,6 +1690,16 @@ function rulesSheet() {
       <li><b>Your lock:</b> only you. Others see that the week is taken.</li>
       <li><b>Your saved albums:</b> only you.</li>
       <li><b>“I’ve heard it” labels:</b> everyone.</li></ul>`],
+    ['What notifications will I get?', html`
+      <p>Once you turn them on in <b>Settings</b>, three kinds:</p>
+      <ul><li><b>New album:</b> when each week’s album is drawn, ${weekly(s.next_week_starts)} for you. It also says when
+      last week’s reviews are out.</li>
+      <li><b>Everyone’s in:</b> when the whole club has put a review on the record early, so the reviews are out.</li>
+      <li><b>Last call:</b> ${lastCallDay(s.next_week_starts)} at 10 AM, only if your review isn’t on the record yet.</li></ul>
+      <p>Nothing arrives between midnight and 8 AM your time: it waits for the morning. Logging a listen in Records
+      doesn’t notify anyone.</p>
+      <p>On iPhone, notifications need iOS 16.4 or later, and the app has to be on your home screen and opened from
+      there.</p>`],
     ['How does the app update?', html`
       <p>By itself. Every time you open it, it checks for a newer version, so new features show up the next time you
       open it.</p>
@@ -1696,6 +1715,146 @@ function rulesSheet() {
         <details class="faq" ${i === 0 ? 'open' : ''}><summary>${q}${I.chevron}</summary><div class="faq-body">${a}</div></details>`)}
       </div>
     </div>`;
+}
+
+// ---------------------------------------------------------------------------
+// Notifications (push.js turns them on and off; sw.js shows them)
+// ---------------------------------------------------------------------------
+
+// Check this phone's notifications. On opening the app, also re-send its address to the club.
+async function checkPush({ refresh = false } = {}) {
+  if (!app.backend) return;
+  const before = app.push;
+  app.push = isDemo() ? app.push || 'off' : await pushStatus(); // the demo only pretends
+  if (refresh && app.push === 'on') refreshPush(rpc).catch(() => {});
+  if (app.push !== before) redraw();
+}
+function redraw() {
+  if (!app.state?.joined) return;
+  if (!isTyping()) render();
+  if (app.sheet?.live && sheetIsOpen()) setHTML(sheetBody(), app.sheet.render());
+}
+// Messages from sw.js: a notification arrived, or one was tapped while the app was open.
+function onWorkerMessage(e) {
+  const m = e.data || {};
+  if (m.kind === 'refresh') quietRefresh(0);
+  if (m.kind === 'open') {
+    const tab = new URL(m.url || './', location.href).hash.slice(1);
+    if (app.state?.joined && tab && tab !== app.tab) switchTab(tab);
+    load();
+  }
+}
+
+// The day of the last call: 10 AM on the deadline's day, or the day before if the deadline is earlier.
+function lastCallDay(iso) {
+  const due = new Date(iso);
+  const at = new Date(due);
+  at.setHours(10, 0, 0, 0);
+  if (at >= due) at.setDate(at.getDate() - 1);
+  return at.toLocaleDateString(undefined, { weekday: 'long' });
+}
+
+const pushAskKey = () => `ftr-push-ask:${me().user_id}`;
+function pushCard() {
+  if (!['off', 'ios-install'].includes(app.push)) return '';
+  try { if (localStorage.getItem(pushAskKey())) return ''; } catch { /* private browsing: show it */ }
+  return html`
+    <section class="card push-card">
+      <span class="push-icon" aria-hidden="true">${I.bell}</span>
+      <div>
+        <h2>Get a nudge when the album drops</h2>
+        <p class="fine">${app.push === 'ios-install'
+          ? 'On iPhone, notifications work once the app is on your home screen. In Safari, tap Share, then Add to Home Screen, and open it from there.'
+          : 'A notification when each new album is drawn and when the reviews come out early, plus a last call if your review isn’t in yet.'}</p>
+        <div class="row-actions">
+          ${app.push === 'off' ? html`<button type="button" class="btn primary sm" data-act="push-on">Turn on</button>` : ''}
+          <button type="button" class="btn quiet sm" data-act="push-later">Not now</button>
+        </div>
+      </div>
+    </section>`;
+}
+
+function notifySection(s) {
+  const what = html`<p class="fine">One when each new album is drawn, one when everyone’s in and the reviews come out
+    early, and a last call on ${lastCallDay(s.next_week_starts)} at 10 AM if your review isn’t on the record yet.
+    Nothing arrives between midnight and 8 AM: it waits for the morning.</p>`;
+  let body;
+  switch (app.push) {
+    case 'unconfigured':
+      body = html`<p class="fine">Notifications aren’t set up for this club yet.</p>`;
+      break;
+    case 'ios-install':
+      body = html`${what}<p class="fine"><b>On iPhone, they only work from the home screen.</b> Add the app (see below),
+        open it from there, then turn them on here.</p>`;
+      break;
+    case 'unsupported':
+      body = html`<p class="fine">This browser can’t show the club’s notifications. On iPhone, update to iOS 16.4 or later
+        and open the app from your home screen. On Android, use Chrome.</p>`;
+      break;
+    case 'denied':
+      body = html`${what}<p class="fine"><b>Notifications are blocked for this app.</b> On iPhone, open Settings, then
+        Notifications, then The Record, and turn on Allow Notifications. On Android, hold the app’s icon, tap App info,
+        then Notifications. Then come back here.</p>`;
+      break;
+    case 'on':
+      body = html`<p class="fine"><b>On for this phone.</b></p>${what}
+        <div class="row-actions">
+          <button type="button" class="btn ghost" data-act="push-test">Send a test</button>
+          <button type="button" class="btn ghost" data-act="push-off">Turn off</button>
+        </div>`;
+      break;
+    case 'off':
+      body = html`${what}<button type="button" class="btn primary block notify-on" data-act="push-on">${I.bell}Turn on notifications</button>`;
+      break;
+    default:
+      body = html`<p class="fine">Checking this phone…</p>`;
+  }
+  return html`<h3>Notifications</h3>${body}`;
+}
+
+async function turnOnPush(el) {
+  if (isDemo()) { app.push = 'on'; toast('Notifications are on. (The demo doesn’t really send any.)'); return redraw(); }
+  el.disabled = true;
+  let result = '';
+  try {
+    result = await enablePush(rpc); // asks for permission first thing, while the tap still counts
+  } catch (e) {
+    toast(`Couldn’t turn on notifications: ${e.message || 'try again.'}`, 'error');
+  }
+  el.disabled = false;
+  app.push = result || (await pushStatus());
+  if (result === 'on') {
+    toast('Notifications are on for this phone.');
+    await load();
+  } else if (result === 'denied') {
+    toast('Notifications are blocked for this app. Settings shows how to allow them.', 'error');
+  }
+  redraw();
+}
+async function turnOffPush(el) {
+  if (isDemo()) { app.push = 'off'; toast('Notifications are off for this phone.'); return redraw(); }
+  el.disabled = true;
+  try {
+    app.push = await disablePush(rpc);
+    toast('Notifications are off for this phone.');
+  } catch (e) {
+    toast(e.message, 'error');
+  }
+  el.disabled = false;
+  redraw();
+}
+async function sendTestPush(el) {
+  if (isDemo()) return toast('The demo doesn’t send notifications. In the club’s app, a test arrives in a few seconds.');
+  el.disabled = true;
+  try {
+    const r = await rpc('send_test_push');
+    toast(r?.sender
+      ? 'Test sent. It should arrive in a few seconds.'
+      : 'Not sent yet: the club’s notifications aren’t connected. The admin connects them by turning on notifications.');
+  } catch (e) {
+    toast(e.message, 'error');
+  }
+  setTimeout(() => { el.disabled = false; }, 3000);
 }
 
 function settingsSheet() {
@@ -1715,6 +1874,8 @@ function settingsSheet() {
         </label>
       </form>
       <p class="fine">New albums arrive every ${weekly(s.next_week_starts)}. Times show in your phone’s time zone${tz ? ` (${tz})` : ''}.</p>
+
+      ${notifySection(s)}
 
       <h3>The club</h3>
       <ul class="members">${s.members.map((m) => html`
@@ -1754,6 +1915,12 @@ function adminSection(s) {
           ${missingLinks(s).length ? html`<button type="button" class="btn ghost" data-act="sp-backfill">Find the missing links</button>` : ''}`
         : html`<p class="fine">Not connected yet, so links have to be pasted by hand.</p>`}
     </div>
+    ${isDemo() ? '' : html`<div class="admin-block">
+      <h4>Notifications</h4>
+      <p class="fine">${s.push_ready
+        ? 'Connected, so the club’s notifications go out.'
+        : 'Not connected yet. Turning on notifications on your own phone (under Notifications, above) connects them for the whole club.'}</p>
+    </div>`}
     <div class="admin-block">
       <h4>Weeks off</h4>
       <p class="fine">A week off gets no album. Taking a week off cancels any lock on it.</p>
@@ -1772,6 +1939,8 @@ const missingLinks = (s) => [...s.pool, s.current?.album, s.previous?.album].fil
 async function signOut() {
   closeSheet();
   drafts.clear();
+  if (app.push === 'on') await disablePush(rpc).catch(() => {});
+  app.push = '';
   await app.backend.auth.signOut();
   gate('in');
 }
@@ -1848,6 +2017,13 @@ const ACTIONS = {
   tab: (el) => switchTab(el.dataset.tab),
   settings: () => sheet('settings', settingsSheet, { live: true, label: 'Settings' }),
   rules: () => sheet('rules', rulesSheet, { label: 'How the club works' }),
+  'push-on': (el) => turnOnPush(el),
+  'push-off': (el) => turnOffPush(el),
+  'push-test': (el) => sendTestPush(el),
+  'push-later': () => {
+    try { localStorage.setItem(pushAskKey(), String(Date.now())); } catch { /* private browsing */ }
+    render();
+  },
   suggest: () => openSuggest(),
   album: (el) => openAlbum(el.dataset.id),
   'pool-sort': (el) => { app.poolSort = el.dataset.v; render(); },

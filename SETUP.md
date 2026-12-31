@@ -109,6 +109,45 @@ which Spotify only lets people with Spotify Premium create. Nobody else has to s
 5. In the app, tap your initial, then under **Admin**, **Spotify links** should say **Connected**.
    Tap **Find the missing links** to fill in the albums already in the pool.
 
+## Phone notifications
+
+The club's notifications (a new album, an early reveal, and a last call on deadline day) are sent by a small
+sender that runs on Supabase: `supabase/functions/notify`. Setting it up takes Supabase's command-line tool,
+which `npm install` in the `tools` folder already includes. Run these in PowerShell, from the `tools` folder.
+
+1. Make the club's notification keys, once:
+
+   ```powershell
+   node make-vapid-keys.mjs https://<your-github-username>.github.io/for-the-record/
+   ```
+
+   The public key goes into `app/js/config.js`. The private key goes into `.secrets/vapid.env`, which git ignores.
+   Keep a copy of that file somewhere safe. If it's ever lost, make new keys with `--force` and save them in
+   Supabase again (step 3); phones pick up the new key the next time the app opens, or with a tap on
+   **Turn on notifications**.
+2. Sign the tool in to your Supabase account (it opens your browser):
+
+   ```powershell
+   npx supabase login
+   ```
+
+3. Save the keys in Supabase and put the sender online. `<project-ref>` is the part of your Project URL before
+   `.supabase.co`:
+
+   ```powershell
+   npx supabase secrets set --env-file ../.secrets/vapid.env --remote=<project-ref>
+   npx supabase functions deploy notify --remote=<project-ref> --no-verify-jwt --use-api
+   ```
+
+   `--no-verify-jwt` lets the database call the sender without signing in. That's safe: the sender only ever
+   sends what the database has queued.
+4. Run `supabase/schema.sql` in the SQL Editor again (it keeps the club's data), then publish the app.
+5. As the admin, open **Settings** on your phone and tap **Turn on notifications**. That also tells the club
+   where its sender is. Then tap **Send a test**.
+
+Everyone else turns them on in **Settings** too, or from the card on **This week**. On iPhone, notifications
+need iOS 16.4 or later, and the app has to be opened from the home screen.
+
 ## Your admin tools
 
 Tap your initial in the top corner, then scroll to **Admin**:

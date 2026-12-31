@@ -4,3 +4,6 @@ Thumbs.db
 *.log
 
 .claude/
+
+# Private keys (the notification sender's VAPID key). Never commit these.
+.secrets/

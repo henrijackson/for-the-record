@@ -24,6 +24,8 @@ create table if not exists public.club (
   max_members int not null default 6 check (max_members between 1 and 50)
 );
 insert into public.club (id) values (1) on conflict (id) do nothing;
+-- Where the notification sender (the Edge Function "notify") lives. The admin's phone fills it in.
+alter table public.club add column if not exists push_url text check (push_url is null or push_url ~ '^https://');
 
 create table if not exists public.members (
   user_id uuid primary key references auth.users(id) on delete cascade,
@@ -124,6 +126,34 @@ create table if not exists public.saved (
   user_id uuid not null references auth.users(id) on delete cascade,
   created_at timestamptz not null default now(),
   primary key (album_id, user_id)
+);
+
+-- Phones that turned notifications on (a member can have several).
+create table if not exists public.push_subscriptions (
+  endpoint text primary key check (endpoint ~ '^https://'),
+  user_id uuid not null references auth.users(id) on delete cascade,
+  p256dh text not null,
+  auth text not null,
+  user_agent text not null default '',
+  created_at timestamptz not null default now(),
+  last_ok_at timestamptz
+);
+
+-- Notifications waiting to go out (and a month of sent ones). One of each kind per person per week.
+create table if not exists public.push_outbox (
+  id bigint generated always as identity primary key,
+  user_id uuid not null references auth.users(id) on delete cascade,
+  kind text not null check (kind in ('album', 'reveal', 'last_call', 'test')),
+  week_id int,
+  title text not null,
+  body text not null default '',
+  url text not null default './',
+  send_after timestamptz not null default now(),
+  claimed_at timestamptz,
+  attempts int not null default 0,
+  sent_at timestamptz,
+  created_at timestamptz not null default now(),
+  unique (user_id, kind, week_id)
 );
 
 -- =====================================================================
@@ -358,6 +388,8 @@ language plpgsql volatile security definer set search_path = public, pg_temp as 
 declare
   v_now timestamptz := clock();
   v_no int := week_no_at(v_now);
+  v_revealed int;
+  v_opened int;
 begin
   if v_no < 1 then return; end if;
   if exists (select 1 from weeks where id = v_no)
@@ -365,10 +397,13 @@ begin
     return;
   end if;
   perform pg_advisory_xact_lock(hashtext('for-the-record-tick'));
-  update weeks set revealed_at = ends_at where revealed_at is null and ends_at <= v_now;
+  with r as (update weeks set revealed_at = ends_at where revealed_at is null and ends_at <= v_now returning id)
+  select max(id) into v_revealed from r;
   if not exists (select 1 from weeks where id = v_no) then
     perform open_week(v_no);
+    v_opened := v_no;
   end if;
+  perform notify_changeover(v_opened, v_revealed);
 end $$;
 
 -- =====================================================================
@@ -442,6 +477,7 @@ begin
     'current', week_json(v_cur),
     'previous', week_json(v_prev),
     'next_week_starts', week_start_at(week_on(v_no + 1)),
+    'push_ready', v_club.push_url is not null,
     'spotify', spotify_ready(),
     'pool', pool_json(),
     'upcoming', (select jsonb_agg(jsonb_build_object(
@@ -712,6 +748,7 @@ begin
       select 1 from members m where not exists (
         select 1 from reviews r where r.week_id = p_week and r.user_id = m.user_id and r.submitted_at is not null)) then
     update weeks set revealed_at = v_now where id = p_week and revealed_at is null;
+    if found then perform notify_reveal(p_week, v_member.user_id); end if;
   end if;
   return get_state();
 end $$;
@@ -1113,6 +1150,218 @@ begin
 end $$;
 
 -- =====================================================================
+-- Phone notifications
+-- =====================================================================
+-- The database decides what to send and when, and puts it in push_outbox. The Edge Function
+-- "notify" (supabase/functions/notify) does the sending: the database pokes it through pg_net
+-- whenever something is due, and the 5-minute timer pokes it too. Nothing goes out between
+-- midnight and 8 AM in the member's own time zone (it waits until 8).
+
+-- When a notification may go out: now, or 8 AM if it's the middle of the night where they are.
+create or replace function public.push_time(p_tz text, p_at timestamptz) returns timestamptz
+language sql stable set search_path = public, pg_temp as $$
+  select case when extract(hour from (p_at at time zone p_tz)) < 8
+    then ((p_at at time zone p_tz)::date + time '08:00') at time zone p_tz
+    else p_at end
+$$;
+
+-- The last call: 10 AM in the member's time zone, on the last day before the deadline.
+create or replace function public.last_call_at(p_tz text, p_deadline timestamptz) returns timestamptz
+language sql stable set search_path = public, pg_temp as $$
+  select case when ((p_deadline at time zone p_tz)::date + time '10:00') at time zone p_tz < p_deadline
+    then ((p_deadline at time zone p_tz)::date + time '10:00') at time zone p_tz
+    else ((p_deadline at time zone p_tz)::date - 1 + time '10:00') at time zone p_tz end
+$$;
+
+-- Queue one notification for one member, if they have notifications on.
+create or replace function public.enqueue_push(p_member public.members, p_kind text, p_week int,
+                                               p_title text, p_body text, p_url text) returns void
+language sql volatile security definer set search_path = public, pg_temp as $$
+  insert into push_outbox (user_id, kind, week_id, title, body, url, send_after, created_at)
+  select p_member.user_id, p_kind, p_week, left(p_title, 120), left(p_body, 300), p_url,
+         push_time(p_member.time_zone, clock()), clock()
+   where exists (select 1 from push_subscriptions s where s.user_id = p_member.user_id)
+  on conflict (user_id, kind, week_id) do nothing
+$$;
+
+-- Ask the sender to run, if anything is due. Never lets a hiccup break whatever called it.
+create or replace function public.kick_push() returns void
+language plpgsql volatile security definer set search_path = public, pg_temp as $$
+declare v_url text;
+begin
+  select push_url into v_url from club where id = 1;
+  if v_url is null or not exists (select 1 from pg_extension where extname = 'pg_net') then return; end if;
+  if not exists (select 1 from push_outbox where sent_at is null and send_after <= clock()) then return; end if;
+  perform net.http_post(url := v_url, body := '{}'::jsonb,
+                        headers := '{"Content-Type": "application/json"}'::jsonb, timeout_milliseconds := 10000);
+exception when others then
+  raise notice 'Couldn''t ask the notification sender to run: %', sqlerrm;
+end $$;
+
+-- Sunday's changeover: the new album (and, if the deadline just revealed last week, that too).
+-- A week with no album still gets "the reviews are out".
+create or replace function public.notify_changeover(p_opened int, p_revealed int) returns void
+language plpgsql volatile security definer set search_path = public, pg_temp as $$
+declare
+  v_week weeks;
+  v_album albums;
+  v_prev_title text;
+  v_m members;
+begin
+  if p_revealed is not null then
+    select a.title into v_prev_title from weeks w join albums a on a.id = w.album_id where w.id = p_revealed;
+  end if;
+  if p_opened is not null then
+    select * into v_week from weeks where id = p_opened;
+    if v_week.album_id is not null then
+      select * into v_album from albums where id = v_week.album_id;
+      for v_m in select * from members loop
+        perform enqueue_push(v_m, 'album', p_opened, 'New album: ' || v_album.title,
+          v_album.artist || '. Reviews are due ' || to_char(v_week.ends_at at time zone v_m.time_zone, 'FMDay "at" FMHH12:MI AM') || '.'
+            || case when v_prev_title is not null then ' Last week’s reviews are out too.' else '' end,
+          './#week');
+      end loop;
+      perform kick_push();
+      return;
+    end if;
+  end if;
+  if v_prev_title is not null then
+    for v_m in select * from members loop
+      perform enqueue_push(v_m, 'reveal', p_revealed, 'The reviews are out', 'See how ' || v_prev_title || ' scored.', './#week');
+    end loop;
+    perform kick_push();
+  end if;
+end $$;
+
+-- Everyone's in early: tell the others (the last one in already knows).
+create or replace function public.notify_reveal(p_week int, p_except uuid) returns void
+language plpgsql volatile security definer set search_path = public, pg_temp as $$
+declare
+  v_title text;
+  v_m members;
+begin
+  select a.title into v_title from weeks w join albums a on a.id = w.album_id where w.id = p_week;
+  for v_m in select * from members where user_id is distinct from p_except loop
+    perform enqueue_push(v_m, 'reveal', p_week, 'Everyone’s in',
+      'The reviews for ' || v_title || ' are out. See how it scored.', './#week');
+  end loop;
+  perform kick_push();
+end $$;
+
+-- Last calls, for members whose review isn't in yet. The 5-minute timer runs this.
+create or replace function public.queue_last_calls() returns void
+language plpgsql volatile security definer set search_path = public, pg_temp as $$
+declare
+  v_now timestamptz := clock();
+  v_week weeks;
+  v_album albums;
+  v_m members;
+begin
+  select * into v_week from weeks
+   where starts_at <= v_now and ends_at > v_now and revealed_at is null and album_id is not null
+   order by id desc limit 1;
+  if not found then return; end if;
+  select * into v_album from albums where id = v_week.album_id;
+  for v_m in
+    select m.* from members m
+     where v_now >= last_call_at(m.time_zone, v_week.ends_at)
+       and not exists (select 1 from reviews r where r.week_id = v_week.id and r.user_id = m.user_id and r.submitted_at is not null)
+  loop
+    perform enqueue_push(v_m, 'last_call', v_week.id, 'Last call: ' || v_album.title,
+      'Your review is due ' || to_char(v_week.ends_at at time zone v_m.time_zone, 'FMDay "at" FMHH12:MI AM')
+        || '. Nobody sees it until the reveal.', './#week');
+  end loop;
+  perform kick_push();
+end $$;
+
+-- A phone turned notifications on (or is checking in). The admin's phone also says where the sender lives.
+create or replace function public.save_push_subscription(p jsonb, p_sender_url text default null) returns jsonb
+language plpgsql volatile security definer set search_path = public, pg_temp as $$
+declare
+  v_member members := require_member();
+  v_endpoint text := btrim(coalesce(p->>'endpoint', ''));
+  v_p256dh text := btrim(coalesce(p->>'p256dh', ''));
+  v_auth text := btrim(coalesce(p->>'auth', ''));
+begin
+  if v_endpoint !~ '^https://' or char_length(v_endpoint) > 1000 then
+    raise exception 'That notification address doesn''t look right.';
+  end if;
+  if v_p256dh !~ '^[A-Za-z0-9_=-]{80,100}$' or v_auth !~ '^[A-Za-z0-9_=-]{16,32}$' then
+    raise exception 'That notification key doesn''t look right.';
+  end if;
+  insert into push_subscriptions (endpoint, user_id, p256dh, auth, user_agent, created_at)
+  values (v_endpoint, v_member.user_id, v_p256dh, v_auth, left(coalesce(p->>'user_agent', ''), 300), clock())
+  on conflict (endpoint) do update set
+    user_id = excluded.user_id, p256dh = excluded.p256dh, auth = excluded.auth, user_agent = excluded.user_agent;
+  if v_member.is_admin and p_sender_url ~ '^https://[a-z0-9]+\.supabase\.co/functions/v1/notify$' then
+    update club set push_url = p_sender_url where id = 1;
+  end if;
+  return jsonb_build_object('ok', true, 'sender', (select push_url is not null from club where id = 1));
+end $$;
+
+create or replace function public.delete_push_subscription(p_endpoint text) returns jsonb
+language plpgsql volatile security definer set search_path = public, pg_temp as $$
+declare v_member members := require_member();
+begin
+  delete from push_subscriptions where endpoint = p_endpoint and user_id = v_member.user_id;
+  return jsonb_build_object('ok', true);
+end $$;
+
+-- "Send me a test": goes out right away, quiet hours or not.
+create or replace function public.send_test_push() returns jsonb
+language plpgsql volatile security definer set search_path = public, pg_temp as $$
+declare v_member members := require_member();
+begin
+  if not exists (select 1 from push_subscriptions where user_id = v_member.user_id) then
+    raise exception 'Turn on notifications on this phone first.';
+  end if;
+  if exists (select 1 from push_outbox where user_id = v_member.user_id and kind = 'test'
+                                          and created_at > clock() - interval '20 seconds') then
+    raise exception 'One test at a time: try again in a few seconds.';
+  end if;
+  insert into push_outbox (user_id, kind, week_id, title, body, url, send_after, created_at)
+  values (v_member.user_id, 'test', null, 'For the Record', 'Notifications work on this phone.', './', clock(), clock());
+  perform kick_push();
+  return jsonb_build_object('ok', true, 'sender', (select push_url is not null from club where id = 1));
+end $$;
+
+-- For the sender only: notifications that are due, one row per phone. Each is handed out once;
+-- if the sender doesn't report back within 2 minutes, it's tried again (up to 3 times).
+create or replace function public.push_claim(p_limit int default 100) returns jsonb
+language plpgsql volatile security definer set search_path = public, pg_temp as $$
+declare
+  v_now timestamptz := clock();
+  v_ids bigint[];
+begin
+  delete from push_outbox where sent_at < v_now - interval '30 days';
+  update push_outbox o set sent_at = v_now
+   where o.sent_at is null and not exists (select 1 from push_subscriptions s where s.user_id = o.user_id);
+  select array_agg(x.id) into v_ids from (
+    select id from push_outbox
+     where sent_at is null and send_after <= v_now and attempts < 3
+       and (claimed_at is null or claimed_at < v_now - interval '2 minutes')
+     order by id
+     limit greatest(coalesce(p_limit, 100), 1)
+     for update skip locked) x;
+  if v_ids is null then return '[]'::jsonb; end if;
+  update push_outbox set attempts = attempts + 1, claimed_at = v_now where id = any(v_ids);
+  return coalesce((
+    select jsonb_agg(jsonb_build_object(
+        'id', o.id, 'kind', o.kind, 'title', o.title, 'body', o.body, 'url', o.url,
+        'endpoint', s.endpoint, 'p256dh', s.p256dh, 'auth', s.auth) order by o.id)
+      from push_outbox o join push_subscriptions s on s.user_id = o.user_id
+     where o.id = any(v_ids)), '[]'::jsonb);
+end $$;
+
+-- For the sender only: what went out, and phones that are gone for good.
+create or replace function public.push_done(p_sent bigint[], p_gone text[], p_ok text[]) returns void
+language sql volatile security definer set search_path = public, pg_temp as $$
+  update push_outbox set sent_at = clock() where id = any(coalesce(p_sent, '{}'::bigint[]));
+  delete from push_subscriptions where endpoint = any(coalesce(p_gone, '{}'::text[]));
+  update push_subscriptions set last_ok_at = clock() where endpoint = any(coalesce(p_ok, '{}'::text[]));
+$$;
+
+-- =====================================================================
 -- Permissions: no direct table access; the app may only call the functions above.
 -- =====================================================================
 
@@ -1127,9 +1376,12 @@ alter table public.reviews enable row level security;
 alter table public.spotify_token enable row level security;
 alter table public.listens enable row level security;
 alter table public.saved enable row level security;
+alter table public.push_subscriptions enable row level security;
+alter table public.push_outbox enable row level security;
 
 revoke all on table public.club, public.members, public.albums, public.weeks, public.locks,
-  public.paused_weeks, public.heard, public.reviews, public.spotify_token, public.listens, public.saved
+  public.paused_weeks, public.heard, public.reviews, public.spotify_token, public.listens, public.saved,
+  public.push_subscriptions, public.push_outbox
   from anon, authenticated;
 
 revoke execute on all functions in schema public from public, anon, authenticated;
@@ -1151,8 +1403,14 @@ grant execute on function
   public.get_album_detail(uuid),
   public.log_listen(uuid, jsonb, numeric, text, boolean, text, boolean),
   public.delete_listen(uuid),
-  public.set_saved(uuid, jsonb, boolean)
+  public.set_saved(uuid, jsonb, boolean),
+  public.save_push_subscription(jsonb, text),
+  public.delete_push_subscription(text),
+  public.send_test_push()
 to authenticated;
+
+-- Only the notification sender (signed in with the project's service key) may claim notifications.
+grant execute on function public.push_claim(int), public.push_done(bigint[], text[], text[]) to service_role;
 
 -- =====================================================================
 -- Timer: change weeks on time even when nobody has the app open.
@@ -1161,8 +1419,18 @@ to authenticated;
 do $timer$
 begin
   create extension if not exists pg_cron with schema pg_catalog;
-  perform cron.schedule('for-the-record-tick', '*/5 * * * *', 'select public.tick()');
+  perform cron.schedule('for-the-record-tick', '*/5 * * * *',
+    'select public.tick(); select public.queue_last_calls(); select public.kick_push();');
 exception when others then
   raise notice 'Skipped the 5-minute timer (%). Weeks will still change whenever someone opens the app.', sqlerrm;
 end
 $timer$;
+
+-- pg_net lets the database call the notification sender over the web.
+do $net$
+begin
+  create extension if not exists pg_net with schema extensions;
+exception when others then
+  raise notice 'Skipped pg_net (%). Notifications will wait for the sender to be called some other way.', sqlerrm;
+end
+$net$;

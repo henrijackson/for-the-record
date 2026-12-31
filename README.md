@@ -28,6 +28,8 @@ It installs to the home screen on iPhone and Android.
 | `app/` | The app itself: plain HTML, CSS and JavaScript, with no build step. This folder is what gets published. |
 | `app/js/config.js` | The Supabase address and publishable key. Empty means the local demo. |
 | `supabase/schema.sql` | The database: tables, who may see what, and the weekly draw and reveal. Paste into Supabase's SQL Editor. |
+| `supabase/functions/notify/` | The notification sender, which runs on Supabase. It encrypts each notification for its phone and sends it. |
+| `.secrets/` | The sender's private key, on this computer only. Git ignores this folder. |
 | `tools/` | Things for this computer only: the local test server, the database tests, and the icon drawer. |
 | `.github/workflows/pages.yml` | Publishes `app/` to GitHub Pages on every push to `main`. |
 | `SETUP.md` | Step-by-step setup for Supabase, GitHub Pages and the phones. |
@@ -43,7 +45,15 @@ If the club's Spotify app keys are saved in Supabase Vault, `spotify_albums` sea
 the database (with the `http` extension), so the app can fill in each album's Spotify link without the keys ever
 reaching a phone. See "Automatic Spotify links" in [SETUP.md](SETUP.md).
 
-A timer in the database (`pg_cron`) runs `tick()` every 5 minutes to reveal and draw on time. The app also runs it
+Notifications work the same way: the database decides. At the changeover, at an early reveal, and for last calls,
+it queues a notification (`push_outbox`) for each member who has turned them on, holding any that would land
+between midnight and 8 AM in that member's time zone. Then it wakes the sender (`supabase/functions/notify`)
+through `pg_net`. The sender encrypts each notification for its phone and hands it to the phone's push service
+(Apple's or Google's), following the Web Push standards (RFC 8291 and RFC 8292). See "Phone notifications" in
+[SETUP.md](SETUP.md).
+
+A timer in the database (`pg_cron`) runs `tick()` every 5 minutes to reveal and draw on time, queue last calls,
+and wake the sender. The app also runs it
 whenever someone opens it, so weeks still change if the timer is ever off.
 
 ## Trying it on this computer
@@ -56,7 +66,8 @@ npm run serve
 
 Then open http://localhost:5180/app/. While `app/js/config.js` is empty, the app runs as a demo: the real database
 rules run inside the browser with five made-up members, and the **Demo** button lets you switch members, move the
-clock forward, and have the others submit reviews. Once `config.js` is filled in, add `?demo` to the address
+clock forward, and have the others submit reviews. (Notifications only pretend in the demo.) `npm test`, in the
+`tools` folder, runs the database, Spotify-matching and notification tests. Once `config.js` is filled in, add `?demo` to the address
 (http://localhost:5180/app/?demo) to get the demo back on this computer.
 
 Tests: `npm test` (in `tools`) checks the database rules and how albums are matched to Spotify.
