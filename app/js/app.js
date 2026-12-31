@@ -1675,6 +1675,12 @@ function rulesSheet() {
       <li><b>Your lock:</b> only you. Others see that the week is taken.</li>
       <li><b>Your saved albums:</b> only you.</li>
       <li><b>“I’ve heard it” labels:</b> everyone.</li></ul>`],
+    ['How does the app update?', html`
+      <p>By itself. Every time you open it, it checks for a newer version, so new features show up the next time you
+      open it.</p>
+      <p>If something looks out of date, close the app completely (swipe it away in the app switcher, don’t just go back
+      to the home screen) and open it again. Still old? Open the club’s link in Safari (Chrome on Android), pull down
+      to refresh, then close and reopen the app.</p>`],
   ];
   return html`
     <div class="rules">
