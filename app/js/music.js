@@ -23,23 +23,92 @@ const busy = (status) => (status === 403 || status === 429
   ? "Apple's search is busy right now. Try again in a minute."
   : "Couldn't reach Apple's search. Check your connection.");
 
+// Lowercase, no accents, letters and digits only: "Björk" and "bjork" compare equal.
+const norm = (x) => String(x || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase()
+  .replace(/[^a-z0-9]+/g, ' ').trim();
+
+// 0 = album, 1 = EP, 2 = single, going by the labels Apple puts on titles. Three tracks or fewer counts as an EP.
+const kindOf = (title, tracks) => (/\s-\s*single$/i.test(title) ? 2 : /\s-\s*ep$/i.test(title) || (tracks && tracks <= 3) ? 1 : 0);
+
+// One album from any of Apple's answers. Song results describe the album they're on.
+function toAlbum(r) {
+  const title = r.collectionName;
+  return {
+    apple_id: r.collectionId,
+    title,
+    artist: (r.wrapperType === 'track' && r.collectionArtistName) || r.artistName || '',
+    artist_id: r.artistId || null,
+    year: r.releaseDate ? Number(r.releaseDate.slice(0, 4)) : null,
+    released: r.releaseDate || '',
+    genre: r.primaryGenreName || '',
+    cover_url: art(r.artworkUrl100, 600),
+    thumb: art(r.artworkUrl100, 160),
+    track_count: r.trackCount || null,
+    kind: kindOf(title, r.trackCount),
+    cleaned: r.collectionExplicitness === 'cleaned',
+  };
+}
+
+const searches = new Map(); // query → results, so retyping a search doesn't ask Apple again
+const discographies = new Map(); // artist id → their albums
+
+// Apple's album search misses a lot (new releases especially, and often an artist's best-known albums),
+// so this also searches songs and keeps the albums they come from, and when the search names an artist,
+// it looks up that artist's whole discography. Albums come first, then EPs; singles only if nothing else.
 export async function searchAlbums(term, signal) {
-  const url = `${ITUNES}/search?${new URLSearchParams({ term, entity: 'album', limit: '25', country: 'US' })}`;
-  const res = await fetch(url, { signal });
-  if (!res.ok) throw new Error(busy(res.status));
-  const data = await res.json();
-  return (data.results || [])
-    .filter((a) => a.collectionId && a.collectionName)
-    .map((a) => ({
-      apple_id: a.collectionId,
-      title: a.collectionName,
-      artist: a.artistName || '',
-      year: a.releaseDate ? Number(a.releaseDate.slice(0, 4)) : null,
-      genre: a.primaryGenreName || '',
-      cover_url: art(a.artworkUrl100, 600),
-      thumb: art(a.artworkUrl100, 160),
-      track_count: a.trackCount || null,
-    }));
+  const q = norm(term);
+  if (searches.has(q)) return searches.get(q);
+  const get = async (path, params) => {
+    const res = await fetch(`${ITUNES}/${path}?${new URLSearchParams({ country: 'US', ...params })}`, { signal });
+    if (!res.ok) throw new Error(busy(res.status));
+    return (await res.json()).results || [];
+  };
+  const [byAlbum, bySong] = await Promise.all([
+    get('search', { term, entity: 'album', limit: '100' }),
+    get('search', { term, entity: 'song', limit: '100' }),
+  ]);
+  const found = [...byAlbum, ...bySong].filter((r) => r.collectionId && r.collectionName).map(toAlbum);
+
+  // Did the search name an artist? Take the longest artist name that appears, word for word, in it.
+  let artist = null;
+  for (const r of [...byAlbum, ...bySong]) {
+    const name = norm(r.artistName);
+    if (name && r.artistId && ` ${q} `.includes(` ${name} `) && (!artist || name.length > artist.name.length)) {
+      artist = { id: r.artistId, name };
+    }
+  }
+  let theirs = [];
+  if (artist) {
+    try {
+      if (!discographies.has(artist.id)) {
+        const list = await get('lookup', { id: String(artist.id), entity: 'album', limit: '200' });
+        discographies.set(artist.id, list.filter((r) => r.wrapperType === 'collection' && r.collectionId).map(toAlbum));
+      }
+      // The words that aren't the artist's name have to start words in the album title ("remi wolf mud" → "Mud").
+      // An exact title match comes first, then albums before EPs, newest first.
+      const rest = ` ${q} `.replace(` ${artist.name} `, ' ').trim().split(' ').filter(Boolean);
+      const exact = (a) => (rest.length && norm(cleanTitle(a.title)) === rest.join(' ') ? 0 : 1);
+      theirs = discographies.get(artist.id)
+        .filter((a) => { const words = norm(a.title).split(' '); return rest.every((w) => words.some((t) => t.startsWith(w))); })
+        .sort((x, y) => exact(x) - exact(y) || x.kind - y.kind || y.released.localeCompare(x.released));
+    } catch (e) {
+      if (e.name === 'AbortError') throw e; // otherwise, show what the searches found
+    }
+  }
+
+  // One entry per album: prefer the plain edition ("Juno" over "Juno (Deluxe)") and the explicit one.
+  const better = (a, b) => (a.title === cleanTitle(a.title)) - (b.title === cleanTitle(b.title)) || b.cleaned - a.cleaned;
+  const out = [];
+  const index = new Map();
+  for (const a of [...theirs, ...found.sort((x, y) => x.kind - y.kind)]) {
+    const key = `${norm(cleanTitle(a.title))}|${norm(a.artist)}`;
+    if (!index.has(key)) { index.set(key, out.length); out.push(a); }
+    else if (better(a, out[index.get(key)]) > 0) out[index.get(key)] = a;
+  }
+  const full = out.filter((a) => a.kind < 2);
+  const results = (full.length ? full : out).slice(0, 40);
+  searches.set(q, results);
+  return results;
 }
 
 // The tracklist and running time for one Apple album.

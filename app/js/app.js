@@ -909,7 +909,7 @@ function suggestSearch() {
     <div class="suggest">
       ${sheetTop('Suggest an album')}
       <p class="fine">Nobody finds out who suggested what until that album’s reveal.</p>
-      <label class="searchbox">${I.search}<input type="search" name="q" value="${sug.q}" placeholder="Search for an album or artist"
+      <label class="searchbox">${I.search}<input type="search" name="q" value="${sug.q}" placeholder="Artist and album, e.g. remi wolf mud"
         autocomplete="off" autocapitalize="none" spellcheck="false" enterkeyhint="search" aria-label="Search Apple’s music catalog"></label>
       <div class="results" aria-live="polite">${resultsList()}</div>
       <button type="button" class="link" data-act="suggest-manual">Can’t find it? Enter it by hand</button>
@@ -924,7 +924,7 @@ function resultsList() {
       <button type="button" class="pool-row" data-act="suggest-pick" data-i="${i}" ${inPool ? 'disabled' : ''}>
         <img class="thumb" src="${a.thumb}" alt="" loading="lazy" decoding="async">
         <span class="pr-text"><b>${a.title}</b><span>${a.artist}</span>
-          <span class="pr-meta">${[a.year, a.track_count && plural(a.track_count, 'track')].filter(Boolean).join(' · ')}</span></span>
+          <span class="pr-meta">${[a.year, a.kind === 1 ? 'EP' : '', a.track_count && plural(a.track_count, 'track')].filter(Boolean).join(' · ')}</span></span>
         ${inPool ? html`<span class="badge">In the pool</span>` : I.chevron}
       </button></li>`;
   })}</ul>`;
@@ -940,7 +940,7 @@ function queueSearch(q) {
     if (box) setHTML(box, '');
     return;
   }
-  sug.timer = setTimeout(() => runSearch(q.trim()), 350);
+  sug.timer = setTimeout(() => runSearch(q.trim()), 600);
 }
 
 async function runSearch(q) {
@@ -952,7 +952,7 @@ async function runSearch(q) {
     const list = await searchAlbums(q, ctrl.signal);
     if (ctrl.signal.aborted) return;
     sug.results = list;
-    setHTML(box, list.length ? resultsList() : html`<p class="fine">No albums found. Try fewer words, or enter it by hand.</p>`);
+    setHTML(box, list.length ? resultsList() : html`<p class="fine">No albums found. Try the artist’s name with the album title, or enter it by hand.</p>`);
   } catch (e) {
     if (e.name !== 'AbortError') setHTML(box, html`<p class="form-error">${e.message}</p>`);
   }
