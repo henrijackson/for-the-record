@@ -147,6 +147,46 @@ export async function spotifyInfo(id) {
   }
 }
 
+export const spotifyAlbumUrl = (id) => `https://open.spotify.com/album/${id}`;
+
+// "Ali Farka Touré & Toumani Diabate" → "Ali Farka Touré", for Spotify's artist filter.
+const firstArtist = (artist) => String(artist || '').split(/\s*(?:,|&|\+|\bfeat\.?|\bfeaturing\b|\bwith\b|\bx\b)\s*/i)[0].trim();
+
+// The Spotify album that matches an album from Apple's catalog, if any. "confident" means the
+// titles are the same (ignoring editions like "Deluxe" or "Remastered") and an artist matches.
+export function pickSpotify(items, album) {
+  const title = norm(cleanTitle(album.title));
+  const artist = ` ${norm(album.artist)} `;
+  let best = null;
+  for (const it of items || []) {
+    const name = norm(cleanTitle(it.name));
+    if (!name || !title) continue;
+    const exact = name === title;
+    if (!exact && !name.startsWith(`${title} `) && !title.startsWith(`${name} `)) continue;
+    const artists = (Array.isArray(it.artists) ? it.artists : [it.artists]).map(norm).filter(Boolean);
+    if (!artists.some((x) => artist.includes(` ${x} `) || ` ${x} `.includes(artist))) continue;
+    let score = exact ? 100 : 50;
+    if (album.track_count && it.total_tracks === album.track_count) score += 10;
+    if (album.year && String(it.release_date || '').startsWith(String(album.year))) score += 5;
+    if (it.type === 'album') score += 3;
+    if (!best || score > best.score) best = { ...it, artists, names: (Array.isArray(it.artists) ? it.artists : [it.artists]).join(', '), score, confident: exact };
+  }
+  return best;
+}
+
+// Search Spotify through the club's database: first with Spotify's album and artist filters, then plainly.
+export async function findOnSpotify(rpc, album) {
+  const title = cleanTitle(album.title) || album.title;
+  if (!title || !album.artist) return null;
+  let guess = null;
+  for (const q of [`album:${title} artist:${firstArtist(album.artist)}`, `${title} ${album.artist}`]) {
+    const match = pickSpotify(await rpc('spotify_albums', { p_query: q }), album);
+    if (match?.confident) return match;
+    guess ||= match;
+  }
+  return guess;
+}
+
 export const spotifySearch = (title, artist) =>
   `https://open.spotify.com/search/${encodeURIComponent(`${cleanTitle(title)} ${artist}`.trim())}/albums`;
 export const spotifyLink = (album) => album.spotify_url || spotifySearch(album.title, album.artist);

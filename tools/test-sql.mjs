@@ -344,6 +344,17 @@ await step('an empty pool leaves the week empty until the admin draws', async ()
   assert.equal(s.current.album.title, 'Fresh');
 });
 
+await step("Spotify lookups are for members, and say when Spotify isn't set up", async () => {
+  await fails(U.eve, 'spotify_albums', { p_query: 'kid a radiohead' }, /not in the club/);
+  await fails(U.ana, 'spotify_albums', { p_query: 'kid a radiohead' }, /isn't connected/);
+  assert.equal((await call(U.ana, 'get_state')).spotify, false);
+  await db.exec(`set request.jwt.claim.sub = '${U.ana}'; set role authenticated;`);
+  try {
+    await assert.rejects(db.query('select * from public.spotify_token'), /permission denied/);
+    await assert.rejects(db.query('select public.spotify_access_token()'), /permission denied/);
+  } finally { await db.exec('reset role;'); }
+});
+
 const failed = results.filter((ok) => !ok).length;
 console.log(`\n${results.length - failed} passed, ${failed} failed\n`);
 process.exit(failed ? 1 : 0);

@@ -83,6 +83,32 @@ After that, every change I push goes live in about a minute.
 5. **Before Sunday, January 3 at 11 PM New York time:** everyone adds a few albums in **Up next**, so the first draw
    has plenty to choose from.
 
+## Automatic Spotify links (optional)
+
+With this on, the app finds each album's Spotify link by itself. It needs a free Spotify developer app,
+which Spotify only lets people with Spotify Premium create. Nobody else has to sign in to Spotify.
+
+1. Go to **developer.spotify.com/dashboard** and log in with your Spotify account. Accept the developer terms if asked.
+2. Click **Create app** and fill in:
+   - **App name:** `For the Record`
+   - **App description:** `Looks up album links for our album club.`
+   - **Redirect URI:** the app's address, `https://<your-github-username>.github.io/for-the-record/`, then click **Add**.
+     The app doesn't use it, but the form requires one.
+   - Under the APIs, tick **Web API**. Tick the terms box, then **Save**.
+3. Open the new app's **Settings**. Copy the **Client ID**, then click **View client secret** and copy the **Client secret**.
+4. In Supabase, open **SQL Editor**, then **New query**. Paste the two lines below, replace the two placeholders
+   with your values (keep the quote marks), and click **Run**:
+
+   ```sql
+   select vault.create_secret('PASTE THE CLIENT ID HERE', 'spotify_client_id');
+   select vault.create_secret('PASTE THE CLIENT SECRET HERE', 'spotify_client_secret');
+   ```
+
+   The keys go into Supabase's encrypted Vault. Phones never see them. To change one later, use
+   **Integrations**, then **Vault**, in Supabase.
+5. In the app, tap your initial, then under **Admin**, **Spotify links** should say **Connected**.
+   Tap **Find the missing links** to fill in the albums already in the pool.
+
 ## Your admin tools
 
 Tap your initial in the top corner, then scroll to **Admin**:
@@ -91,3 +117,4 @@ Tap your initial in the top corner, then scroll to **Admin**:
   review on the record.
 - **Weeks off:** takes a future week off (no album that week). Any lock on that week is cancelled.
 - **Remove from the pool:** open any album in **Up next**.
+- **Spotify links:** once Spotify is connected (above), fills in links for albums that don't have one.

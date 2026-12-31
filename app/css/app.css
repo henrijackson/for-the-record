@@ -575,7 +575,8 @@ b { font-weight: 600; }
 .sp-status { color: var(--faint); font-size: 12.5px; }
 .sp-status.ok { color: var(--good); }
 .sp-status.bad { color: var(--danger); }
-.sp-find { margin-top: 10px; }
+.sp-links { display: flex; flex-wrap: wrap; gap: 8px 18px; margin-top: 10px; }
+.sp-status .link { font-size: inherit; }
 .suggest-form > .btn.block { margin-top: 20px; }
 .edit-form .row-actions { margin-top: 20px; }
 

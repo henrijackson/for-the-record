@@ -13,6 +13,9 @@ const SCHEMA_URL = '../supabase/schema.sql';
 const SCRATCH = new URLSearchParams(location.search).get('demo') === 'scratch';
 const DB_NAME = SCRATCH ? undefined : 'idb://for-the-record-demo';
 const KEY = SCRATCH ? 'ftr-scratch-' : 'ftr-demo-';
+// For testing the Spotify lookups without Spotify: ?demo=scratch&fakespotify answers searches
+// with the demo's own albums, under made-up Spotify ids.
+const FAKE_SPOTIFY = SCRATCH && new URLSearchParams(location.search).has('fakespotify');
 
 export const PEOPLE = [
   { name: 'Henri', tz: 'America/New_York' },
@@ -121,9 +124,26 @@ export async function createDemoBackend() {
     };
   };
 
+  const fakeAlbums = FAKE_SPOTIFY ? await (await fetch('js/demo-albums.json', { cache: 'no-store' })).json() : [];
+  const fold = (x) => String(x || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+  const fakeSpotify = (query) => {
+    const q = ` ${fold(String(query).replace(/\b(album|artist):/g, ' '))} `;
+    return fakeAlbums
+      .filter((a) => fold(cleanTitle(a.title)).split(' ').every((w) => q.includes(` ${w} `)))
+      .map((a) => ({
+        id: `${fold(a.title).replace(/ /g, '')}${'x'.repeat(22)}`.slice(0, 22), name: cleanTitle(a.title), artists: [a.artist.split(' & ')[0]],
+        type: 'album', release_date: `${a.year}-01-01`, total_tracks: a.track_count, image: a.cover_url,
+      }));
+  };
+
   return {
     mode: 'demo',
-    rpc: (fn, args) => rpcAs(user, fn, args),
+    rpc: async (fn, args) => {
+      if (FAKE_SPOTIFY && fn === 'spotify_albums') return fakeSpotify(args.p_query);
+      const result = await rpcAs(user, fn, args);
+      if (FAKE_SPOTIFY && result?.joined) result.spotify = true;
+      return result;
+    },
     auth: {
       session: async () => ({ user: { id: user } }),
       signIn: async () => {}, signUp: async () => ({ needsConfirm: false }),

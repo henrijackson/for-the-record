@@ -383,6 +383,7 @@ begin
     'current', week_json(v_cur),
     'previous', week_json(v_prev),
     'next_week_starts', week_start_at(week_on(v_no + 1)),
+    'spotify', spotify_ready(),
     'pool', pool_json(),
     'upcoming', (select jsonb_agg(jsonb_build_object(
           'week', n, 'starts_on', week_on(n), 'starts_at', week_start_at(week_on(n)),
@@ -671,6 +672,109 @@ begin
 end $$;
 
 -- =====================================================================
+-- Spotify links, found automatically (optional)
+-- =====================================================================
+-- Once the club's Spotify app keys are saved in Supabase Vault as spotify_client_id and
+-- spotify_client_secret (see SETUP.md), members' phones can search Spotify for an album
+-- through spotify_albums(). The keys never leave the database; phones only get results.
+
+do $http$
+begin
+  create extension if not exists http with schema extensions;
+exception when others then
+  raise notice 'Skipped the http extension (%). Spotify links won''t be found automatically.', sqlerrm;
+end
+$http$;
+
+-- Spotify's access token, kept for the hour it lasts.
+create table if not exists public.spotify_token (
+  id int primary key default 1 check (id = 1),
+  token text not null,
+  expires_at timestamptz not null
+);
+
+-- True once the http extension is on and both keys are saved.
+create or replace function public.spotify_ready() returns boolean
+language plpgsql stable security definer set search_path = public, pg_temp as $$
+begin
+  if not exists (select 1 from pg_extension where extname = 'http') or to_regclass('vault.decrypted_secrets') is null then
+    return false;
+  end if;
+  return (select count(distinct name) = 2 from vault.decrypted_secrets
+           where name in ('spotify_client_id', 'spotify_client_secret') and coalesce(decrypted_secret, '') <> '');
+end $$;
+
+create or replace function public.spotify_access_token() returns text
+language plpgsql volatile security definer set search_path = public, pg_temp as $$
+declare
+  v_token text;
+  v_id text;
+  v_secret text;
+  v_status int;
+  v_content text;
+begin
+  select token into v_token from spotify_token where id = 1 and expires_at > now() + interval '1 minute';
+  if v_token is not null then return v_token; end if;
+  if not spotify_ready() then raise exception 'Spotify isn''t connected yet.'; end if;
+  select btrim(decrypted_secret) into v_id from vault.decrypted_secrets where name = 'spotify_client_id' limit 1;
+  select btrim(decrypted_secret) into v_secret from vault.decrypted_secrets where name = 'spotify_client_secret' limit 1;
+  perform set_config('http.timeout_msec', '8000', true);
+  select r.status, r.content into v_status, v_content
+    from extensions.http((
+      'POST', 'https://accounts.spotify.com/api/token',
+      array[extensions.http_header('Authorization',
+        'Basic ' || replace(encode(convert_to(v_id || ':' || v_secret, 'UTF8'), 'base64'), E'\n', ''))],
+      'application/x-www-form-urlencoded',
+      'grant_type=client_credentials')::extensions.http_request) r;
+  if v_status is distinct from 200 then
+    raise exception 'Spotify didn''t accept the club''s app keys (status %). Check them in Supabase Vault.', v_status;
+  end if;
+  v_token := v_content::jsonb->>'access_token';
+  insert into spotify_token (id, token, expires_at)
+  values (1, v_token, now() + make_interval(secs => coalesce((v_content::jsonb->>'expires_in')::int, 3600)))
+  on conflict (id) do update set token = excluded.token, expires_at = excluded.expires_at;
+  return v_token;
+end $$;
+
+-- Search Spotify's albums. Members only. Returns up to 10 albums: id, name, artists, and so on.
+create or replace function public.spotify_albums(p_query text) returns jsonb
+language plpgsql volatile security definer set search_path = public, pg_temp as $$
+declare
+  v_member members := require_member();
+  v_q text := left(btrim(coalesce(p_query, '')), 200);
+  v_status int;
+  v_content text;
+  v_try int := 0;
+begin
+  if v_q = '' then return '[]'::jsonb; end if;
+  if not spotify_ready() then raise exception 'Spotify isn''t connected yet.'; end if;
+  loop
+    v_try := v_try + 1;
+    perform set_config('http.timeout_msec', '8000', true);
+    select r.status, r.content into v_status, v_content
+      from extensions.http((
+        'GET', 'https://api.spotify.com/v1/search?type=album&limit=10&q=' || extensions.urlencode(v_q::varchar),
+        array[extensions.http_header('Authorization', 'Bearer ' || spotify_access_token())],
+        null, null)::extensions.http_request) r;
+    exit when v_status is distinct from 401 or v_try >= 2;
+    delete from spotify_token; -- the saved token stopped working early: get a new one and try once more
+  end loop;
+  if v_status = 429 then raise exception 'Spotify is busy. Try again in a minute.'; end if;
+  if v_status is distinct from 200 then raise exception 'Spotify didn''t answer the search (status %).', v_status; end if;
+  return coalesce((
+    select jsonb_agg(jsonb_build_object(
+        'id', a->>'id',
+        'name', a->>'name',
+        'type', a->>'album_type',
+        'artists', (select coalesce(jsonb_agg(x->>'name'), '[]'::jsonb) from jsonb_array_elements(coalesce(a->'artists', '[]'::jsonb)) x),
+        'release_date', a->>'release_date',
+        'total_tracks', (a->>'total_tracks')::int,
+        'image', a->'images'->0->>'url'))
+      from jsonb_array_elements(coalesce(v_content::jsonb->'albums'->'items', '[]'::jsonb)) a
+     where jsonb_typeof(a) = 'object' and coalesce(a->>'id', '') ~ '^[A-Za-z0-9]{22}$'), '[]'::jsonb);
+end $$;
+
+-- =====================================================================
 -- Permissions: no direct table access; the app may only call the functions above.
 -- =====================================================================
 
@@ -682,9 +786,10 @@ alter table public.locks enable row level security;
 alter table public.paused_weeks enable row level security;
 alter table public.heard enable row level security;
 alter table public.reviews enable row level security;
+alter table public.spotify_token enable row level security;
 
 revoke all on table public.club, public.members, public.albums, public.weeks, public.locks,
-  public.paused_weeks, public.heard, public.reviews from anon, authenticated;
+  public.paused_weeks, public.heard, public.reviews, public.spotify_token from anon, authenticated;
 
 revoke execute on all functions in schema public from public, anon, authenticated;
 grant execute on function
@@ -699,7 +804,8 @@ grant execute on function
   public.cancel_lock(),
   public.save_review(int, numeric, text, boolean, text, boolean),
   public.admin_redraw(),
-  public.admin_set_paused(date, boolean)
+  public.admin_set_paused(date, boolean),
+  public.spotify_albums(text)
 to authenticated;
 
 -- =====================================================================

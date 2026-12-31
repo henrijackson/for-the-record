@@ -36,6 +36,10 @@ The app never reads the database tables directly. It calls a handful of database
 yet: other people's reviews before the reveal, who suggested what, and whose lock is whose. Every function returns
 the whole state of the club, which the app then shows.
 
+If the club's Spotify app keys are saved in Supabase Vault, `spotify_albums` searches Spotify from inside
+the database (with the `http` extension), so the app can fill in each album's Spotify link without the keys ever
+reaching a phone. See "Automatic Spotify links" in [SETUP.md](SETUP.md).
+
 A timer in the database (`pg_cron`) runs `tick()` every 5 minutes to reveal and draw on time. The app also runs it
 whenever someone opens it, so weeks still change if the timer is ever off.
 
@@ -52,4 +56,4 @@ rules run inside the browser with five made-up members, and the **Demo** button 
 clock forward, and have the others submit reviews. Once `config.js` is filled in, add `?demo` to the address
 (http://localhost:5180/app/?demo) to get the demo back on this computer.
 
-Database tests: `npm test` (in `tools`).
+Tests: `npm test` (in `tools`) checks the database rules and how albums are matched to Spotify.

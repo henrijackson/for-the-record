@@ -9,7 +9,7 @@ import {
 } from './ui.js';
 import {
   art, isAppleArt, cleanTitle, searchAlbums, albumTracks, parseSpotify, isShortSpotifyLink, spotifyInfo,
-  spotifySearch, spotifyLink,
+  spotifySearch, spotifyLink, findOnSpotify, spotifyAlbumUrl,
 } from './music.js';
 import { coverAccent, setAccent, DEFAULT_ACCENT } from './color.js';
 
@@ -849,6 +849,76 @@ const spotifyField = (value = '') => html`
       value="${value}" placeholder="https://open.spotify.com/album/…">
     <small class="sp-status">${value ? '' : SPOTIFY_HINT}</small></label>`;
 
+// --- Spotify links, found automatically once the club's Spotify app is connected (state.spotify) ---
+
+const spForms = new WeakMap(); // form → { ticket, filled, guess, timer }
+const spOf = (form) => { if (!spForms.has(form)) spForms.set(form, {}); return spForms.get(form); };
+const rpc = (fn, args) => app.backend.rpc(fn, args);
+
+function spSay(form, content, cls = '') {
+  const status = $('.sp-status', form);
+  if (!status) return;
+  if (typeof content === 'string') status.textContent = content;
+  else setHTML(status, content);
+  status.className = `sp-status ${cls}`;
+}
+
+// Look the album up on Spotify and fill in its link, unless someone has typed a link of their own.
+async function lookUpSpotify(form, album, { force = false } = {}) {
+  if (!app.state?.spotify || !form?.isConnected || !album.title || !album.artist) return;
+  const st = spOf(form);
+  const input = form.elements.spotify;
+  const ours = () => !!st.filled && input.value.trim() === st.filled;
+  if (input.value.trim() && !ours() && !force) return;
+  const ticket = (st.ticket = (st.ticket || 0) + 1);
+  spSay(form, 'Looking for it on Spotify…');
+  let match;
+  try {
+    match = await findOnSpotify(rpc, album);
+  } catch (e) {
+    if (ticket === st.ticket) spSay(form, `Couldn’t look it up on Spotify. ${e.message}`, 'bad');
+    return;
+  }
+  if (ticket !== st.ticket || !form.isConnected) return;
+  if (match?.confident) return useSpotify(form, match);
+  if (ours()) { input.value = ''; st.filled = null; }
+  st.guess = match || null;
+  if (match) {
+    spSay(form, html`Closest on Spotify: <b>${match.name}</b> · ${match.names}${match.release_date ? ` (${match.release_date.slice(0, 4)})` : ''}.
+      <button type="button" class="link" data-act="sp-use">Use it</button>`);
+  } else {
+    spSay(form, 'Not found on Spotify. Paste a link if you have one.');
+  }
+}
+
+function useSpotify(form, m) {
+  const st = spOf(form);
+  st.filled = spotifyAlbumUrl(m.id);
+  st.guess = null;
+  form.elements.spotify.value = st.filled;
+  spSay(form, `✓ Found on Spotify: ${m.name} · ${m.names}`, 'ok');
+  if (form.classList.contains('suggest-form') && sug.picked) {
+    sug.spotify = { id: m.id, title: m.name, cover_url: m.image || '' };
+    if (sug.picked.manual && m.image) {
+      sug.picked.cover_url = m.image;
+      setHTML($('.sf-cover', form), html`<img src="${m.image}" alt="">`);
+    }
+  }
+}
+
+// In the suggestion form, look again shortly after the title or artist changes.
+function queueSpotifyLookup(form) {
+  const st = spOf(form);
+  clearTimeout(st.timer);
+  st.timer = setTimeout(() => {
+    const f = form.elements;
+    lookUpSpotify(form, {
+      title: f.title.value.trim(), artist: f.artist.value.trim(),
+      year: Number(f.year.value) || null, track_count: sug.picked?.track_count || null,
+    });
+  }, 900);
+}
+
 function editForm(a) {
   return html`
     <form class="edit-form" data-id="${a.id}" novalidate>
@@ -856,7 +926,10 @@ function editForm(a) {
       <p class="fine">${a.title} · ${a.artist}</p>
       ${detailFields(a, 'Pitch')}
       ${spotifyField(a.spotify_url || '')}
-      <a class="link sp-find" href="${spotifySearch(a.title, a.artist)}" target="_blank" rel="noopener">Find it on Spotify ${I.ext}</a>
+      <div class="sp-links">
+        ${app.state.spotify ? html`<button type="button" class="link" data-act="sp-find" data-id="${a.id}">Look it up automatically</button>` : ''}
+        <a class="link sp-find" href="${spotifySearch(a.title, a.artist)}" target="_blank" rel="noopener">Find it on Spotify ${I.ext}</a>
+      </div>
       <p class="form-error" role="alert" hidden></p>
       <div class="row-actions">
         <button type="button" class="btn ghost" data-act="album" data-id="${a.id}">Cancel</button>
@@ -971,7 +1044,7 @@ function suggestForm() {
         <div class="sf-cover">${p.cover_url ? html`<img src="${p.cover_url}" alt="">` : html`<div class="cover-blank"><span>?</span></div>`}</div>
         <div class="sf-text">
           ${p.manual
-            ? html`<p class="fine">Paste its Spotify link below and the cover fills in.</p>`
+            ? html`<p class="fine">${app.state.spotify ? 'Type the album and artist, and the cover and Spotify link fill in.' : 'Paste its Spotify link below and the cover fills in.'}</p>`
             : html`<p class="fine sf-tracks">${tracksLine(p)}</p>`}
           <button type="button" class="link" data-act="suggest-back">${p.manual ? 'Search instead' : 'Pick a different album'}</button>
         </div>
@@ -983,7 +1056,7 @@ function suggestForm() {
       </div>
       ${detailFields({ genre: p.genre }, 'Your pitch')}
       ${spotifyField()}
-      <a class="link sp-find" href="${spotifySearch(p.title, p.artist)}" target="_blank" rel="noopener">Find it on Spotify ${I.ext}</a>
+      <div class="sp-links"><a class="link sp-find" href="${spotifySearch(p.title, p.artist)}" target="_blank" rel="noopener">Find it on Spotify ${I.ext}</a></div>
       <p class="form-error" role="alert" hidden></p>
       <button type="submit" class="btn primary block">Add to the pool</button>
       ${datalists()}
@@ -1006,6 +1079,9 @@ function pickAlbum(a) {
       if (line && sug.picked?.apple_id === appleId) line.textContent = plural(sug.picked.track_count || 0, 'track');
     });
   sheet('suggest', suggestForm, { label: 'Suggest an album' });
+  lookUpSpotify($('.suggest-form'), {
+    title: sug.picked.title, artist: sug.picked.artist, year: sug.picked.year, track_count: sug.picked.track_count,
+  });
 }
 
 function queueSpotifyCheck(form, input) {
@@ -1121,6 +1197,14 @@ function adminSection(s) {
     <h3>Admin</h3>
     <div class="admin-block"><h4>This week’s album</h4>${redraw}</div>
     <div class="admin-block">
+      <h4>Spotify links</h4>
+      ${s.spotify
+        ? html`<p class="fine">Connected: new suggestions get their Spotify link automatically.${missingLinks(s).length
+            ? ` ${plural(missingLinks(s).length, 'album')} still ${missingLinks(s).length === 1 ? 'has' : 'have'} no link.` : ''}</p>
+          ${missingLinks(s).length ? html`<button type="button" class="btn ghost" data-act="sp-backfill">Find the missing links</button>` : ''}`
+        : html`<p class="fine">Not connected yet, so links have to be pasted by hand.</p>`}
+    </div>
+    <div class="admin-block">
       <h4>Weeks off</h4>
       <p class="fine">A week off gets no album. Taking a week off cancels any lock on it.</p>
       <ul class="week-toggles">${s.upcoming.map((w) => html`
@@ -1131,6 +1215,9 @@ function adminSection(s) {
     </div>
     <p class="fine">To remove an album from the pool, open it in Up next.</p>`;
 }
+
+// Albums the admin can give a link to: the pool, this week's and last week's.
+const missingLinks = (s) => [...s.pool, s.current?.album, s.previous?.album].filter((a) => a && !a.spotify_id);
 
 async function signOut() {
   closeSheet();
@@ -1288,6 +1375,42 @@ const ACTIONS = {
   'sign-out': () => signOut(),
 
   'suggest-pick': (el) => { const a = sug.results[Number(el.dataset.i)]; if (a) pickAlbum(a); },
+  'sp-use': (el) => {
+    const form = el.closest('form');
+    const guess = form && spOf(form).guess;
+    if (guess) useSpotify(form, guess);
+  },
+  'sp-find': (el) => {
+    const form = el.closest('form');
+    const a = [...app.state.pool, app.state.current?.album, app.state.previous?.album].find((x) => x?.id === el.dataset.id);
+    if (form && a) lookUpSpotify(form, a, { force: true });
+  },
+  'sp-backfill': async (el) => {
+    const albums = missingLinks(app.state);
+    if (!albums.length) return toast('Every album already has a Spotify link.');
+    el.disabled = true;
+    let found = 0;
+    let next = null;
+    for (const [i, a] of albums.entries()) {
+      el.textContent = `Looking up ${i + 1} of ${albums.length}…`;
+      try {
+        const m = await findOnSpotify(rpc, a);
+        if (m?.confident) {
+          next = await app.backend.rpc('update_album', { p_album: a.id, p: { spotify_id: m.id } });
+          found++;
+        }
+      } catch (e) {
+        if (!/already has that Spotify link/.test(e.message)) { toast(e.message, 'error'); break; }
+      }
+    }
+    if (next) setState(next);
+    el.disabled = false;
+    el.textContent = 'Find the missing links';
+    const left = albums.length - found;
+    toast(found
+      ? `Added Spotify links to ${plural(found, 'album')}.${left ? ` ${left} more need a link pasted by hand.` : ''}`
+      : 'No sure matches on Spotify, so nothing was changed.');
+  },
   'suggest-manual': () => {
     sug.picked = { manual: true, title: '', artist: '', year: null, genre: '', cover_url: '' };
     sug.spotify = null;
@@ -1367,6 +1490,7 @@ function bindEvents() {
     if ((t.name === 'title' || t.name === 'artist') && form.classList.contains('suggest-form')) {
       const find = $('.sp-find', form);
       if (find) find.href = spotifySearch(form.elements.title.value, form.elements.artist.value);
+      queueSpotifyLookup(form);
     }
   });
   document.addEventListener('change', (e) => {
