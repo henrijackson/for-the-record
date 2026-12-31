@@ -1606,8 +1606,14 @@ function rulesSheet() {
   const adminIs = !admin ? 'The admin' : admin.user_id === s.me.user_id ? 'You’re the club’s admin, so you' : `${admin.name} is the club’s admin, and`;
   const items = [
     ['What’s the idea?', html`
-      <p>One album a week, listened to front to back. During the week everyone scores it and writes a review. Reviews stay
-      off the record until the reveal, so nobody’s opinion sways anyone else’s.</p>`],
+      <p>Two things in one app.</p>
+      <p><b>The weekly album.</b> One album a week, listened to front to back by the whole club. During the week
+      everyone scores it and writes a review. Reviews stay off the record until the reveal, so nobody’s opinion sways
+      anyone else’s.</p>
+      <p><b>Everything else you listen to.</b> In <b>Records</b>, log any album you hear on your own, with a score and a
+      review, and share it with the club. You can see what everyone else has been playing too: their reviews are there
+      to read, and their scores show once you’ve logged the album yourself. It’s the club’s shared listening diary, and
+      a good place to find your next favorite, or your next suggestion for the pool.</p>`],
     ['When does a week start and end?', html`
       <p>The week changes over ${when}. At that moment last week’s reviews are revealed, if they weren’t already, and
       the next album is drawn. You have until the next changeover to listen and review.</p>

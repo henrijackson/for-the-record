@@ -1,7 +1,7 @@
 {
   "name": "For the Record",
   "short_name": "The Record",
-  "description": "Our album club: one album a week, heard front to back.",
+  "description": "Our album club: one album a week, heard front to back, and a shared diary of everything else we listen to.",
   "id": "./",
   "start_url": "./",
   "scope": "./",

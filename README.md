@@ -4,6 +4,9 @@ Our album club. Every week the club listens to one album, front to back. During 
 (0.0 to 10.0), picks a favorite track and writes a review. Reviews stay off the record until Sunday night, or
 until everyone's in, and then they're revealed together.
 
+Outside the weekly album, members log whatever else they listen to in **Records**, the club's shared listening
+diary. Everyone can read those reviews; the scores show once you've logged the album yourself.
+
 The app lives at `https://<github-username>.github.io/for-the-record/` once it's set up ([SETUP.md](SETUP.md)).
 It installs to the home screen on iPhone and Android.
 

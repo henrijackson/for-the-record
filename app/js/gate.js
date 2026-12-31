@@ -5,7 +5,7 @@ const brand = html`
   <div class="gate-brand">
     <div class="gate-disc" aria-hidden="true"><span></span></div>
     <h1>For the Record</h1>
-    <p>One album a week, front to back. Reviews stay off the record until Sunday.</p>
+    <p>One album a week, front to back, plus a shared diary of everything else you’re listening to.</p>
   </div>`;
 
 const FORMS = {
