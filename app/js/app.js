@@ -44,6 +44,8 @@ const I = {
   search: svg('<circle cx="11" cy="11" r="6.5"/><path d="M20 20l-4.2-4.2"/>'),
   lock: svg('<rect x="5" y="11" width="14" height="9" rx="2"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/>'),
   chevron: svg('<path d="M9 6l6 6-6 6"/>', 'i i-chev'),
+  book: svg('<path d="M3 5.5c2.5-1.2 5.5-1.2 9 .7 3.5-1.9 6.5-1.9 9-.7v13c-2.5-1.2-5.5-1.2-9 .7-3.5-1.9-6.5-1.9-9-.7z"/><path d="M12 6.2v13.5"/>'),
+  back: svg('<path d="M15 6l-6 6 6 6"/>'),
   ext: svg('<path d="M14 5h5v5M19 5l-8 8M18 14v4a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h4"/>'),
 };
 
@@ -1153,12 +1155,90 @@ async function submitSuggestion(form) {
 // Settings, the club, and admin tools
 // ---------------------------------------------------------------------------
 
+// The club's rules, written from the settings the club actually runs on.
+function rulesSheet() {
+  const s = app.state;
+  const local = weekly(s.next_week_starts);
+  const sameZone = Intl.DateTimeFormat().resolvedOptions().timeZone === s.club.time_zone;
+  const clubTime = new Date(s.next_week_starts).toLocaleString(undefined, {
+    weekday: 'long', hour: 'numeric', minute: '2-digit', timeZone: s.club.time_zone,
+  });
+  const city = (s.club.time_zone.split('/').pop() || '').replace(/_/g, ' ');
+  const when = sameZone ? `every ${local}` : `every ${clubTime} ${city} time, which is ${local} for you`;
+  const admin = s.members.find((m) => m.is_admin);
+  const adminIs = !admin ? 'The admin' : admin.user_id === s.me.user_id ? 'You’re the club’s admin, so you' : `${admin.name} is the club’s admin, and`;
+  const items = [
+    ['What’s the idea?', html`
+      <p>One album a week, listened to front to back. During the week everyone scores it and writes a review. Reviews stay
+      off the record until the reveal, so nobody’s opinion sways anyone else’s.</p>`],
+    ['When does a week start and end?', html`
+      <p>The week changes over ${when}. At that moment last week’s reviews are revealed, if they weren’t already, and
+      the next album is drawn. You have until the next changeover to listen and review.</p>
+      <p>Times in the app are always shown in your phone’s time zone.</p>`],
+    ['How is the album chosen?', html`
+      <p>By lottery, from the pool in <b>Up next</b>. To keep things varied, the draw avoids last week’s suggester and
+      last week’s genre whenever there’s something else to pick.</p>
+      <p>A locked album beats the lottery (next question).</p>`],
+    ['Can I make sure an album comes up?', html`
+      <p>Yes: lock it in. Open any album in <b>Up next</b> and choose a week. Everyone gets one lock at a time, and you
+      can cancel it whenever you like before that week starts.</p>
+      <p>Others see that the week is taken, but not which album, or who locked it.</p>`],
+    ['How do I suggest an album?', html`
+      <p>In <b>Up next</b>, tap <b>Suggest an album</b> and search for it. The artist plus the album title works best,
+      like “remi wolf mud”. Add a one-line pitch, the country and the language, and it’s in the pool.</p>
+      <p>${s.spotify ? 'The Spotify link fills itself in when the app can find it.' : 'You can paste its Spotify link too.'}
+      An album that’s already in the pool, or that the club has already played, can’t be added again.</p>`],
+    ['Does anyone know I suggested it?', html`
+      <p>Not until that album’s reveal. Until then only you can see it’s yours, and you can edit its details while it
+      waits in the pool.</p>`],
+    ['What if I’ve heard an album before?', html`
+      <p>Open it in <b>Up next</b> and tap <b>I’ve heard it</b>. It stays in the draw: the label just lets everyone know.</p>`],
+    ['How do reviews work?', html`
+      <ul><li>Score it from 0.0 to 10.0.</li><li>Pick a favorite track, and say whether you’d listen again.</li>
+      <li>Write as much or as little as you like.</li></ul>
+      <p>Save a draft whenever you like: only you can see it. When you’re ready, put it on the record. You can still
+      change it until the reveal.</p>`],
+    ['When are reviews revealed?', html`
+      <p>All at once, never one by one: as soon as everyone has put a review on the record, or when the week ends,
+      whichever comes first. The reveal shows every score and review, the group score, and who suggested the album.
+      After that, reviews can’t be changed.</p>`],
+    ['What if I miss a week?', html`
+      <p>No harm done. You can still add a late review for last week’s album, under <b>Last week</b> on
+      <b>This week</b>. It’s marked late and counts toward the group score.</p>
+      <p>The early reveal waits for everyone, so a week you’re behind on is revealed at the deadline instead.</p>`],
+    ['What does the admin do?', html`
+      <p>${adminIs} can redraw this week’s album (only until someone puts a review on the record), take a week off
+      (no album that week, and any lock on it is cancelled), and remove albums from the pool.</p>
+      <p>The admin can’t see anyone’s reviews before the reveal, or who suggested what.</p>`],
+    ['What if the pool runs out?', html`
+      <p>Then that week starts without an album. Add a few suggestions, and the admin can draw one for the week.</p>`],
+    ['Who sees what?', html`
+      <ul><li><b>Your drafts:</b> only you.</li><li><b>Your review:</b> everyone, after the reveal.</li>
+      <li><b>Who suggested an album:</b> everyone, after its reveal.</li>
+      <li><b>Your lock:</b> only you. Others see that the week is taken.</li>
+      <li><b>“I’ve heard it” labels:</b> everyone.</li></ul>`],
+  ];
+  return html`
+    <div class="rules">
+      ${sheetTop('How the club works')}
+      <button type="button" class="link back" data-act="settings">${I.back}Settings</button>
+      <div class="faqs">${items.map(([q, a], i) => html`
+        <details class="faq" ${i === 0 ? 'open' : ''}><summary>${q}${I.chevron}</summary><div class="faq-body">${a}</div></details>`)}
+      </div>
+    </div>`;
+}
+
 function settingsSheet() {
   const s = app.state;
   const tz = (Intl.DateTimeFormat().resolvedOptions().timeZone || '').replace(/_/g, ' ');
   return html`
     <div class="settings">
       ${sheetTop('Settings')}
+      <button type="button" class="row-link" data-act="rules">
+        <span class="row-icon">${I.book}</span>
+        <span><b>How the club works</b><small>The idea, the draw, deadlines, and what happens if you miss a week</small></span>
+        ${I.chevron}
+      </button>
       <form class="name-form" novalidate>
         <label class="field"><span>Your name</span>
           <span class="inline"><input name="name" maxlength="30" autocomplete="off" value="${s.me.name}"><button class="btn ghost" type="submit">Save</button></span>
@@ -1296,6 +1376,7 @@ const ACTIONS = {
   retry: () => location.reload(),
   tab: (el) => switchTab(el.dataset.tab),
   settings: () => sheet('settings', settingsSheet, { live: true, label: 'Settings' }),
+  rules: () => sheet('rules', rulesSheet, { label: 'How the club works' }),
   suggest: () => openSuggest(),
   album: (el) => openAlbum(el.dataset.id),
   'pool-sort': (el) => { app.poolSort = el.dataset.v; render(); },

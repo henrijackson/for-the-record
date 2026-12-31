@@ -581,6 +581,31 @@ b { font-weight: 600; }
 .edit-form .row-actions { margin-top: 20px; }
 
 /* Settings */
+.row-link {
+  display: grid; grid-template-columns: auto 1fr auto; align-items: center; gap: 12px;
+  width: 100%; margin: 6px 0 6px; padding: 12px 14px;
+  border: 1px solid var(--line); border-radius: 14px; background: var(--card); color: var(--text); text-align: left;
+}
+.row-link b { display: block; font-weight: 600; }
+.row-link small { display: block; margin-top: 1px; color: var(--muted); font-size: 13px; line-height: 1.35; }
+.row-icon {
+  display: grid; place-items: center; width: 38px; height: 38px; border-radius: 11px;
+  background: color-mix(in srgb, var(--accent) 18%, transparent); color: var(--accent);
+}
+
+/* How the club works */
+.link.back { margin: 2px 0 10px; }
+.link.back .i { width: 16px; height: 16px; }
+.faq { border-top: 1px solid var(--line); }
+.faq summary {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  padding: 14px 0; list-style: none; cursor: pointer; font-weight: 600;
+}
+.faq summary::-webkit-details-marker { display: none; }
+.faq[open] summary .i-chev { transform: rotate(90deg); }
+.faq-body { display: grid; gap: 8px; padding: 0 0 16px; color: var(--muted); line-height: 1.55; }
+.faq-body b { color: var(--text); }
+.faq-body ul { display: grid; gap: 4px; margin: 0; padding-left: 18px; }
 .settings h3, .demo-sheet h3 {
   margin: 26px 0 10px; color: var(--muted);
   font-size: 13px; font-weight: 700; letter-spacing: 0.1em; text-transform: uppercase;
