@@ -161,6 +161,26 @@ create table if not exists public.reactions (
 create unique index if not exists reactions_review_once on public.reactions (week_id, author, user_id, emoji) where week_id is not null;
 create unique index if not exists reactions_listen_once on public.reactions (album_id, author, user_id, emoji) where album_id is not null;
 
+-- Listens someone deleted, kept for 30 days so they can come back exactly as they were, with the
+-- replies and reactions that went with them. The timer clears older ones.
+create table if not exists public.deleted_listens (
+  id bigint generated always as identity primary key,
+  album_id uuid not null references public.albums(id) on delete cascade,
+  user_id uuid not null references auth.users(id) on delete cascade,
+  listen jsonb not null,
+  replies jsonb not null default '[]'::jsonb,
+  reactions jsonb not null default '[]'::jsonb,
+  deleted_at timestamptz not null default now()
+);
+create index if not exists deleted_listens_user_idx on public.deleted_listens (user_id, deleted_at desc);
+
+-- When the check-in workflow last called (see public.check_in).
+create table if not exists public.check_ins (
+  id int primary key default 1 check (id = 1),
+  last_at timestamptz not null default now(),
+  total bigint not null default 0
+);
+
 -- Phones that turned notifications on (a member can have several).
 create table if not exists public.push_subscriptions (
   endpoint text primary key check (endpoint ~ '^https://'),
@@ -722,8 +742,10 @@ begin
   if exists (select 1 from weeks where album_id = p_album) then
     raise exception 'Albums the club has listened to stay in the catalogue.';
   end if;
-  if exists (select 1 from listens where album_id = p_album) or exists (select 1 from saved where album_id = p_album) then
-    -- People logged or saved it, so it leaves the pool but stays in their records.
+  if exists (select 1 from listens where album_id = p_album) or exists (select 1 from saved where album_id = p_album)
+     or exists (select 1 from deleted_listens where album_id = p_album) then
+    -- People logged or saved it (or deleted a listen they may restore), so it leaves the pool
+    -- but stays in their records.
     update albums set in_pool = false where id = p_album;
     delete from locks where album_id = p_album;
   else
@@ -1102,15 +1124,95 @@ language sql volatile security definer set search_path = public, pg_temp as $$
      and not exists (select 1 from weeks w where w.album_id = a.id)
      and not exists (select 1 from listens l where l.album_id = a.id)
      and not exists (select 1 from saved s where s.album_id = a.id)
+     and not exists (select 1 from deleted_listens d where d.album_id = a.id)
 $$;
 
+-- Deleting a listen moves it to Recently deleted for 30 days (see restore_listen).
 create or replace function public.delete_listen(p_album uuid) returns jsonb
 language plpgsql volatile security definer set search_path = public, pg_temp as $$
 declare v_member members := require_member();
 begin
-  delete from listens where album_id = p_album and user_id = v_member.user_id;
+  perform pg_advisory_xact_lock(hashtext('for-the-record-album'));
+  perform trash_listen(p_album, v_member.user_id);
   perform forget_album(p_album);
   return get_records();
+end $$;
+
+-- Move a listen to Recently deleted, with the replies and reactions on it (they'd otherwise go
+-- with the listen).
+create or replace function public.trash_listen(p_album uuid, p_user uuid) returns void
+language plpgsql volatile security definer set search_path = public, pg_temp as $$
+declare v_listen jsonb;
+begin
+  select to_jsonb(l) into v_listen from listens l where l.album_id = p_album and l.user_id = p_user;
+  if v_listen is null then return; end if;
+  insert into deleted_listens (album_id, user_id, listen, replies, reactions, deleted_at)
+  values (p_album, p_user, v_listen,
+    coalesce((select jsonb_agg(to_jsonb(r) order by r.id) from replies r
+               where r.album_id = p_album and r.author = p_user), '[]'::jsonb),
+    coalesce((select jsonb_agg(to_jsonb(x) order by x.id) from reactions x
+               where x.album_id = p_album and x.author = p_user), '[]'::jsonb),
+    clock());
+  delete from listens where album_id = p_album and user_id = p_user;
+end $$;
+
+-- Bring back one of your deleted listens exactly as it was: its date, score and review, and the
+-- replies and reactions on it. Without p_id it's your latest deletion of that album (the Undo
+-- button). If you've logged the album again since, the two swap places: the listen you have
+-- now moves to Recently deleted.
+create or replace function public.restore_listen(p_album uuid, p_id bigint default null) returns jsonb
+language plpgsql volatile security definer set search_path = public, pg_temp as $$
+declare
+  v_member members := require_member();
+  v_gone deleted_listens;
+begin
+  perform pg_advisory_xact_lock(hashtext('for-the-record-album'));
+  select * into v_gone from deleted_listens d
+   where d.user_id = v_member.user_id and d.album_id = p_album
+     and (p_id is null or d.id = p_id)
+     and d.deleted_at > clock() - interval '30 days'
+   order by d.deleted_at desc, d.id desc
+   limit 1;
+  if not found then raise exception 'That deleted listen isn''t there any more.'; end if;
+  perform trash_listen(v_gone.album_id, v_member.user_id);
+  delete from deleted_listens where id = v_gone.id;
+  insert into listens select * from jsonb_populate_record(null::listens, v_gone.listen);
+  -- Replies and reactions come back too, except from anyone who has since left.
+  insert into replies overriding system value
+    select r.* from jsonb_populate_recordset(null::replies, v_gone.replies) r
+     where exists (select 1 from auth.users u where u.id = r.user_id);
+  insert into reactions overriding system value
+    select x.* from jsonb_populate_recordset(null::reactions, v_gone.reactions) x
+     where exists (select 1 from auth.users u where u.id = x.user_id);
+  delete from saved where album_id = v_gone.album_id and user_id = v_member.user_id;
+  return get_records();
+end $$;
+
+-- Your deleted listens from the last 30 days, newest first. Only you see yours.
+create or replace function public.get_deleted_listens() returns jsonb
+language plpgsql stable security definer set search_path = public, pg_temp as $$
+declare v_member members := require_member();
+begin
+  return coalesce((
+    select jsonb_agg(jsonb_build_object(
+        'id', d.id, 'album_id', d.album_id, 'title', a.title, 'artist', a.artist, 'cover_url', a.cover_url,
+        'score', (d.listen->>'score')::numeric, 'deleted_at', d.deleted_at,
+        'keep_until', d.deleted_at + interval '30 days',
+        'replies', jsonb_array_length(d.replies), 'reactions', jsonb_array_length(d.reactions),
+        'logged_again', exists (select 1 from listens l where l.album_id = d.album_id and l.user_id = d.user_id))
+      order by d.deleted_at desc, d.id desc)
+      from deleted_listens d join albums a on a.id = d.album_id
+     where d.user_id = v_member.user_id and d.deleted_at > clock() - interval '30 days'), '[]'::jsonb);
+end $$;
+
+-- The timer clears deleted listens after 30 days, then any album nobody needs any more.
+create or replace function public.purge_deleted_listens() returns void
+language plpgsql volatile security definer set search_path = public, pg_temp as $$
+declare v_albums uuid[];
+begin
+  with gone as (delete from deleted_listens where deleted_at <= clock() - interval '30 days' returning album_id)
+  select array_agg(distinct album_id) into v_albums from gone;
+  perform forget_album(a) from unnest(coalesce(v_albums, '{}'::uuid[])) a;
 end $$;
 
 -- Save an album to listen to later (or unsave it). Saves are private to you.
@@ -1519,6 +1621,18 @@ language sql volatile security definer set search_path = public, pg_temp as $$
 $$;
 
 -- =====================================================================
+-- Staying awake: Supabase pauses a free project after a week with too little database activity.
+-- =====================================================================
+
+-- A GitHub workflow (.github/workflows/check-in.yml) calls this every few hours, so a quiet week,
+-- over a holiday break say, never puts the app to sleep. Anyone may call it: all it does is count.
+create or replace function public.check_in() returns void
+language sql volatile security definer set search_path = public, pg_temp as $$
+  insert into check_ins as c (id, last_at, total) values (1, now(), 1)
+  on conflict (id) do update set last_at = now(), total = c.total + 1;
+$$;
+
+-- =====================================================================
 -- Permissions: no direct table access; the app may only call the functions above.
 -- =====================================================================
 
@@ -1537,10 +1651,13 @@ alter table public.push_subscriptions enable row level security;
 alter table public.push_outbox enable row level security;
 alter table public.replies enable row level security;
 alter table public.reactions enable row level security;
+alter table public.deleted_listens enable row level security;
+alter table public.check_ins enable row level security;
 
 revoke all on table public.club, public.members, public.albums, public.weeks, public.locks,
   public.paused_weeks, public.heard, public.reviews, public.spotify_token, public.listens, public.saved,
-  public.push_subscriptions, public.push_outbox, public.replies, public.reactions
+  public.push_subscriptions, public.push_outbox, public.replies, public.reactions,
+  public.deleted_listens, public.check_ins
   from anon, authenticated;
 
 revoke execute on all functions in schema public from public, anon, authenticated;
@@ -1562,6 +1679,8 @@ grant execute on function
   public.get_album_detail(uuid),
   public.log_listen(uuid, jsonb, numeric, text, boolean, text, boolean),
   public.delete_listen(uuid),
+  public.restore_listen(uuid, bigint),
+  public.get_deleted_listens(),
   public.set_saved(uuid, jsonb, boolean),
   public.save_push_subscription(jsonb, text),
   public.delete_push_subscription(text),
@@ -1570,6 +1689,9 @@ grant execute on function
   public.delete_reply(bigint),
   public.toggle_reaction(int, uuid, uuid, text)
 to authenticated;
+
+-- The check-in workflow calls in with just the publishable key, without signing in.
+grant execute on function public.check_in() to anon, authenticated;
 
 -- Only the notification sender (signed in with the project's service key) may claim notifications.
 grant execute on function public.push_claim(int), public.push_done(bigint[], text[], text[]) to service_role;
@@ -1582,7 +1704,7 @@ do $timer$
 begin
   create extension if not exists pg_cron with schema pg_catalog;
   perform cron.schedule('for-the-record-tick', '*/5 * * * *',
-    'select public.tick(); select public.queue_last_calls(); select public.kick_push();');
+    'select public.tick(); select public.queue_last_calls(); select public.kick_push(); select public.purge_deleted_listens();');
 exception when others then
   raise notice 'Skipped the 5-minute timer (%). Weeks will still change whenever someone opens the app.', sqlerrm;
 end

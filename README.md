@@ -32,6 +32,7 @@ It installs to the home screen on iPhone and Android.
 | `.secrets/` | The sender's private key, on this computer only. Git ignores this folder. |
 | `tools/` | Things for this computer only: the local test server, the database tests, and the icon drawer. |
 | `.github/workflows/pages.yml` | Publishes `app/` to GitHub Pages on every push to `main`. |
+| `.github/workflows/check-in.yml` | Checks in with Supabase every 4 hours, so a quiet week never gets the project paused. |
 | `SETUP.md` | Step-by-step setup for Supabase, GitHub Pages and the phones. |
 
 ## How it fits together
@@ -53,8 +54,17 @@ through `pg_net`. The sender encrypts each notification for its phone and hands 
 [SETUP.md](SETUP.md).
 
 A timer in the database (`pg_cron`) runs `tick()` every 5 minutes to reveal and draw on time, queue last calls,
-and wake the sender. The app also runs it
+wake the sender, and clear listens deleted more than 30 days ago. The app also runs `tick()`
 whenever someone opens it, so weeks still change if the timer is ever off.
+
+Deleting a listen moves it, with its replies and reactions, to `deleted_listens` for 30 days (Recently deleted, in
+Settings), so `restore_listen` can bring it back exactly as it was.
+
+Supabase pauses a free project after a week with too little database activity. So a GitHub workflow
+(`.github/workflows/check-in.yml`) calls `check_in()` every 4 hours with the publishable key; all it does is count.
+Each run also switches the workflow on again, because GitHub turns off a public repository's schedules after 60
+days without activity. If it ever stops anyway, Supabase emails a warning a week before pausing, and a paused project
+can be restored from the dashboard with its data.
 
 ## Trying it on this computer
 

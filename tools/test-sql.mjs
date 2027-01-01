@@ -667,6 +667,74 @@ await step('the reply and reaction tables are locked away', async () => {
   } finally { await db.exec('reset role;'); }
 });
 
+await step('a deleted listen waits in Recently deleted, and Undo brings it back exactly as it was', async () => {
+  const gem = await albumOf('Pool Gem');
+  // Ana deleted her Pool Gem listen above, with Dev's reply and her own reaction on it.
+  const [gone] = await call(U.ana, 'get_deleted_listens');
+  assert.deepEqual([gone.title, Number(gone.score), gone.replies, gone.reactions, gone.logged_again], ['Pool Gem', 9, 1, 1, false]);
+  assert.deepEqual(await call(U.ben, 'get_deleted_listens'), [], 'only you see yours');
+  await fails(U.ben, 'restore_listen', { p_album: gem }, /isn't there any more/);
+  const [{ listen: was }] = await sql('select listen from deleted_listens where id = $1', [gone.id]);
+  await call(U.ana, 'restore_listen', { p_album: gem });
+  const [back] = await sql('select to_jsonb(l) as l from listens l where album_id = $1 and user_id = $2', [gem, U.ana]);
+  assert.deepEqual(back.l, was, 'same score, review, date and times');
+  const own = (await call(U.ana, 'get_album_detail', { p_album: gem })).my_listen.thread;
+  assert.deepEqual([own.replies[0].body, own.replies[0].name, own.reactions[0].emoji], ['Adding this to my list', 'Dev', '🙏']);
+  assert.deepEqual(await call(U.ana, 'get_deleted_listens'), []);
+  await fails(U.ana, 'restore_listen', { p_album: gem }, /isn't there any more/);
+});
+await step('restoring after logging the album again swaps the two, so nothing is lost', async () => {
+  const gem = await albumOf('Pool Gem');
+  await call(U.ana, 'delete_listen', { p_album: gem });
+  await call(U.ana, 'log_listen', { p_album: gem, p: null, ...listen(3) });
+  const [old] = await call(U.ana, 'get_deleted_listens');
+  assert.deepEqual([Number(old.score), old.logged_again], [9, true]);
+  await call(U.ana, 'restore_listen', { p_album: gem, p_id: old.id });
+  const [row] = await sql('select score::float as s from listens where album_id = $1 and user_id = $2', [gem, U.ana]);
+  assert.equal(row.s, 9);
+  const trash = await call(U.ana, 'get_deleted_listens');
+  assert.deepEqual(trash.map((t) => [Number(t.score), t.logged_again]), [[3, true]]);
+});
+await step('after 30 days a deleted listen is gone for good, and so is an album nobody needs', async () => {
+  const { album_id: id } = await call(U.ben, 'log_listen', { p_album: null, p: album('Lonely Record', 'Artist Z', 'Folk'), ...listen(6) });
+  await call(U.ben, 'delete_listen', { p_album: id });
+  const albums = async () => (await sql('select count(*)::int as n from albums where id = $1', [id]))[0].n;
+  assert.equal(await albums(), 1, 'the album waits with the deleted listen');
+  const keep = now;
+  const daysOn = async (n) => (await sql('select ($1::timestamptz + make_interval(days => $2))::text as t', [keep, n]))[0].t;
+  try {
+    now = await daysOn(20);
+    await call(U.ana, 'delete_listen', { p_album: await albumOf('Pool Gem') }); // her 9.0, restored above
+    now = await daysOn(31);
+    assert.deepEqual(await call(U.ben, 'get_deleted_listens'), [], 'hidden once the 30 days are up');
+    await fails(U.ben, 'restore_listen', { p_album: id }, /isn't there any more/);
+    await sql('select public.purge_deleted_listens()');
+    const ana = await call(U.ana, 'get_deleted_listens');
+    assert.deepEqual(ana.map((t) => Number(t.score)), [9], 'a deletion from 11 days ago stays; her 31-day-old one goes');
+  } finally { now = keep; }
+  assert.equal((await sql('select count(*)::int as n from deleted_listens where album_id = $1', [id]))[0].n, 0);
+  assert.equal(await albums(), 0, 'then the album is forgotten');
+});
+await step('the check-in works without signing in, and only counts', async () => {
+  await db.exec("set request.jwt.claim.sub = ''; set role anon;");
+  try {
+    await db.query('select public.check_in()');
+    await db.query('select public.check_in()');
+    await assert.rejects(db.query('select * from public.check_ins'), /permission denied/);
+    await assert.rejects(db.query('select public.get_deleted_listens()'), /permission denied/);
+    await assert.rejects(db.query('select public.get_state()'), /permission denied/);
+  } finally { await db.exec('reset role;'); }
+  assert.equal((await sql('select total::int as n from check_ins'))[0].n, 2);
+});
+await step('Recently deleted is locked away too', async () => {
+  await db.exec(`set request.jwt.claim.sub = '${U.ana}'; set role authenticated;`);
+  try {
+    await assert.rejects(db.query('select * from public.deleted_listens'), /permission denied/);
+    await assert.rejects(db.query('select public.trash_listen(null, null)'), /permission denied/);
+    await assert.rejects(db.query('select public.purge_deleted_listens()'), /permission denied/);
+  } finally { await db.exec('reset role;'); }
+});
+
 const failed = results.filter((ok) => !ok).length;
 console.log(`\n${results.length - failed} passed, ${failed} failed\n`);
 process.exit(failed ? 1 : 0);

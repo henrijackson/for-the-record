@@ -31,12 +31,26 @@ export const setHTML = (el, content) => { el.innerHTML = String(content); };
 // ---------------------------------------------------------------------------
 
 let toastTimer;
-export function toast(message, kind = '') {
+// A message at the bottom of the screen. With an action ({ label, run }), it carries a button
+// (like Undo) and stays up for 10 seconds.
+export function toast(message, kind = '', { action } = {}) {
   const el = $('#toast');
   el.textContent = message;
-  el.className = `toast show ${kind}`;
+  if (action) {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = 'toast-act';
+    b.textContent = action.label;
+    b.addEventListener('click', () => {
+      clearTimeout(toastTimer);
+      el.classList.remove('show');
+      action.run();
+    }, { once: true });
+    el.append(b);
+  }
+  el.className = `toast show ${kind}${action ? ' has-act' : ''}`;
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => el.classList.remove('show'), kind === 'error' ? 5200 : 2800);
+  toastTimer = setTimeout(() => el.classList.remove('show'), action ? 10000 : kind === 'error' ? 5200 : 2800);
 }
 
 // ---------------------------------------------------------------------------

@@ -34,6 +34,7 @@ const app = {
   picking: null,       // the review whose emoji picker is open (its thread key)
   replying: null,      // the review you're writing a reply to (its thread key)
   replyDrafts: new Map(), // thread key → a reply not sent yet
+  trash: null,         // your Recently deleted listens (get_deleted_listens), loaded with Settings
 };
 const isDemo = () => app.backend?.mode === 'demo';
 const me = () => app.state.me;
@@ -1878,6 +1879,10 @@ function rulesSheet() {
       <p>If it’s an album waiting in the pool, the app checks first. You can lock it in so the club listens with you,
       take it out of the pool if you suggested it, or log it anyway. Then you’re marked as having heard it, and only
       you see your review until the club plays it.</p>`],
+    ['What if I delete a listen by mistake?', html`
+      <p>Tap <b>Undo</b> on the message that pops up. After that, it waits in <b>Settings</b> under <b>Recently
+      deleted</b> for 30 days. Restoring it brings it back as it was: its date, score and review, and the replies and
+      reactions on it.</p>`],
     ['Why are some scores hidden?', html`
       <p>You see an album’s scores once you’ve given yours: a review on the record for a club week, or your own logged
       listen. Written reviews are always there to read, to tempt you. That way nobody’s number sways yours.</p>`],
@@ -1915,6 +1920,7 @@ function rulesSheet() {
       <li><b>Who suggested an album:</b> everyone, after its reveal.</li>
       <li><b>Your lock:</b> only you. Others see that the week is taken.</li>
       <li><b>Your saved albums:</b> only you.</li>
+      <li><b>Your Recently deleted listens:</b> only you.</li>
       <li><b>“I’ve heard it” labels:</b> everyone.</li>
       <li><b>Replies and reactions:</b> everyone, with your name on them.</li></ul>`],
     ['What notifications will I get?', html`
@@ -2104,6 +2110,8 @@ function settingsSheet() {
 
       ${notifySection(s)}
 
+      ${trashSection()}
+
       <h3>The club</h3>
       <ul class="members">${s.members.map((m) => html`
         <li><span class="avatar sm" aria-hidden="true">${initials(m.name)}</span><span>${m.name}${m.user_id === s.me.user_id ? ' (you)' : ''}</span>${m.is_admin ? html`<span class="tag">Admin</span>` : ''}</li>`)}
@@ -2116,6 +2124,44 @@ function settingsSheet() {
         <b>Android:</b> open it in Chrome, tap ⋮, then Add to Home screen or Install app.</p>
       ${isDemo() ? '' : html`<button type="button" class="btn ghost block" data-act="sign-out">Sign out</button>`}
     </div>`;
+}
+
+// Your deleted listens from the last 30 days. Only shown when there are some.
+function trashSection() {
+  const list = app.trash || [];
+  if (!list.length) return '';
+  return html`
+    <h3>Recently deleted</h3>
+    <p class="fine">Listens you’ve deleted wait here for 30 days. Restoring one brings it back as it was, replies and
+      reactions included.</p>
+    <ul class="trash">${list.map((t) => html`
+      <li>
+        ${coverImg(t, 'trash-cover')}
+        <span><b>${t.title}</b><small>${t.artist} · ${score1(t.score)} · deleted ${fmt.short(t.deleted_at)}</small></span>
+        <button type="button" class="btn ghost sm" data-act="trash-restore" data-id="${t.id}">Restore</button>
+      </li>`)}
+    </ul>`;
+}
+// Fetched each time Settings opens, and after a restore.
+async function loadTrash() {
+  try {
+    app.trash = await app.backend.rpc('get_deleted_listens');
+  } catch {
+    return; // not worth an error: Settings works without it
+  }
+  if (app.sheet?.kind === 'settings' && sheetIsOpen() && !isTyping()) setHTML(sheetBody(), app.sheet.render());
+}
+// The Undo on "Listen deleted": bring it straight back.
+async function undoDelete(id, title) {
+  try {
+    app.records = await app.backend.rpc('restore_listen', { p_album: id });
+  } catch (e) {
+    return toast(e.message, 'error');
+  }
+  app.trash = null;
+  if (app.tab === 'records' && !isTyping()) render();
+  await openRecord(id);
+  toast(`Your listen of ${title} is back.`);
 }
 
 function adminSection(s) {
@@ -2242,7 +2288,7 @@ async function demoStep(fn, message) {
 const ACTIONS = {
   retry: () => location.reload(),
   tab: (el) => switchTab(el.dataset.tab),
-  settings: () => sheet('settings', settingsSheet, { live: true, label: 'Settings' }),
+  settings: () => { sheet('settings', settingsSheet, { live: true, label: 'Settings' }); loadTrash(); },
   rules: () => sheet('rules', rulesSheet, { label: 'How the club works' }),
   'push-on': (el) => turnOnPush(el),
   'push-off': (el) => turnOffPush(el),
@@ -2350,8 +2396,12 @@ const ACTIONS = {
     const d = app.detail;
     if (!d) return;
     const talk = d.my_listen?.thread;
-    const gone = talk?.replies.length || talk?.reactions.length ? ', along with the replies and reactions on it' : '';
-    const ok = await confirmDialog({ title: 'Delete your listen?', body: `Your score and review of ${d.title} will be gone${gone}.`, ok: 'Delete', danger: true });
+    const withTalk = talk?.replies.length || talk?.reactions.length ? ', replies and reactions included' : '';
+    const ok = await confirmDialog({
+      title: 'Delete your listen?',
+      body: `It waits in Recently deleted in Settings for 30 days${withTalk}, in case you change your mind.`,
+      ok: 'Delete', danger: true,
+    });
     if (!ok) return;
     el.disabled = true;
     try {
@@ -2361,10 +2411,33 @@ const ACTIONS = {
       return toast(e.message, 'error');
     }
     clearDraft(`l:${d.id}`);
+    app.trash = null;
     if (app.records.some((r) => r.id === d.id)) await openRecord(d.id);
     else closeSheet();
     if (app.tab === 'records') render();
-    toast('Deleted.');
+    toast('Listen deleted.', '', { action: { label: 'Undo', run: () => undoDelete(d.id, d.title) } });
+  },
+  'trash-restore': async (el) => {
+    const t = app.trash?.find((x) => x.id === Number(el.dataset.id));
+    if (!t) return;
+    if (t.logged_again) {
+      const ok = await confirmDialog({
+        title: 'Swap your listens?',
+        body: `You’ve logged ${t.title} again since. Restoring brings this one back and moves the one you have now to Recently deleted.`,
+        ok: 'Restore',
+      });
+      if (!ok) return;
+    }
+    el.disabled = true;
+    try {
+      app.records = await app.backend.rpc('restore_listen', { p_album: t.album_id, p_id: t.id });
+    } catch (e) {
+      el.disabled = false;
+      return toast(e.message, 'error');
+    }
+    if (app.tab === 'records' && !isTyping()) render();
+    toast(`${t.title} is back in Records.`);
+    await loadTrash();
   },
   'rec-save': async (el) => {
     const d = app.detail;

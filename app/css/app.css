@@ -642,6 +642,20 @@ b { font-weight: 600; }
 }
 .toast.show { opacity: 1; transform: translate(-50%, 0); }
 .toast.error { background: #ff7a6e; color: #1c0705; }
+.toast.has-act { display: flex; align-items: center; gap: 16px; padding-right: 8px; text-align: left; }
+.toast.has-act.show { pointer-events: auto; }
+.toast-act {
+  min-height: 36px; padding: 0 14px; border: 0; border-radius: 10px;
+  background: #141217; color: #f4efe7; font: inherit; font-weight: 700; cursor: pointer;
+}
+
+/* Recently deleted, in Settings */
+.trash { list-style: none; margin: 8px 0 0; padding: 0; }
+.trash li { display: grid; grid-template-columns: 44px 1fr auto; align-items: center; gap: 12px; padding: 10px 0; border-top: 1px solid var(--line); }
+.trash li:first-child { border-top: 0; }
+.trash-cover { width: 44px; height: 44px; border-radius: 6px; object-fit: cover; background: var(--line); }
+.trash b { display: block; font-weight: 600; }
+.trash small { display: block; color: var(--muted); font-size: 13px; }
 
 /* Album sheet */
 .as-head { display: grid; grid-template-columns: 112px 1fr; align-items: center; gap: 16px; margin-top: 14px; padding-right: 40px; }

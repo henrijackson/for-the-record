@@ -1,0 +1,49 @@
+# Keeps the club's Supabase project awake. Supabase pauses a free project after a week with too
+# little database activity, so this checks in every few hours: a quiet week, over a holiday break
+# say, never puts the app to sleep. It reads the project's address and publishable key from
+# app/js/config.js, and calls public.check_in() (see supabase/schema.sql), which only counts.
+name: Check in with Supabase
+
+on:
+  schedule:
+    - cron: '23 */4 * * *' # six times a day, off the hour, when GitHub's timer is least busy
+  workflow_dispatch: # run it by hand from the Actions tab
+
+permissions:
+  contents: read
+  actions: write # only for the last step, which keeps this schedule switched on
+
+concurrency:
+  group: check-in
+  cancel-in-progress: false
+
+jobs:
+  check-in:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: app/js/config.js
+          sparse-checkout-cone-mode: false
+
+      - name: Check in with the club's database
+        run: |
+          url=$(sed -n "s/^export const SUPABASE_URL = '\(.*\)';.*/\1/p" app/js/config.js)
+          key=$(sed -n "s/^export const SUPABASE_KEY = '\(.*\)';.*/\1/p" app/js/config.js)
+          if [ -z "$url" ] || [ -z "$key" ]; then
+            echo "::notice::app/js/config.js has no Supabase project yet, so there's nothing to check in with."
+            exit 0
+          fi
+          curl --fail-with-body --silent --show-error --max-time 30 \
+            --retry 4 --retry-delay 30 --retry-all-errors \
+            -X POST "$url/rest/v1/rpc/check_in" \
+            -H "apikey: $key" -H "Content-Type: application/json" -d '{}'
+          echo "Checked in with $url"
+
+      # GitHub switches off a public repository's scheduled workflows after 60 days without any
+      # activity in it. Switching this one on again each time resets that count.
+      - name: Keep this schedule switched on
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api --method PUT "repos/${{ github.repository }}/actions/workflows/check-in.yml/enable"
