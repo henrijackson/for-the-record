@@ -136,11 +136,12 @@ which `npm install` in the `tools` folder already includes. Run these in PowerSh
 
    ```powershell
    npx supabase secrets set --env-file ../.secrets/vapid.env --remote=<project-ref>
-   npx supabase functions deploy notify --remote=<project-ref> --no-verify-jwt --use-api
+   npx supabase functions deploy notify --workdir .. --remote=<project-ref> --no-verify-jwt --use-api
    ```
 
-   `--no-verify-jwt` lets the database call the sender without signing in. That's safe: the sender only ever
-   sends what the database has queued.
+   `--workdir ..` points the tool at the project folder, where the sender's code is. `--no-verify-jwt` lets
+   the database call the sender without signing in. That's safe: the sender only ever sends what the
+   database has queued.
 4. Run `supabase/schema.sql` in the SQL Editor again (it keeps the club's data), then publish the app.
 5. As the admin, open **Settings** on your phone and tap **Turn on notifications**. That also tells the club
    where its sender is. Then tap **Send a test**.
