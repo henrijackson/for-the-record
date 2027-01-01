@@ -190,3 +190,144 @@ export async function findOnSpotify(rpc, album) {
 export const spotifySearch = (title, artist) =>
   `https://open.spotify.com/search/${encodeURIComponent(`${cleanTitle(title)} ${artist}`.trim())}/albums`;
 export const spotifyLink = (album) => album.spotify_url || spotifySearch(album.title, album.artist);
+
+// ---------------------------------------------------------------------------------------------
+// Country, language and finer genres from MusicBrainz, the free, community-run music database.
+// It answers browsers directly, but asks for no more than one request a second, and says it's
+// busy (503) when asked faster or when it's overloaded. Then this waits and tries again.
+
+const MB = 'https://musicbrainz.org/ws/2';
+let mbNext = 0; // when the next request may go out, shared by every lookup on this phone
+
+const sleep = (ms, signal) => new Promise((resolve, reject) => {
+  if (!(ms > 0)) return resolve();
+  const t = setTimeout(resolve, ms);
+  signal?.addEventListener('abort', () => { clearTimeout(t); reject(new DOMException('Aborted', 'AbortError')); }, { once: true });
+});
+
+// One request. Returns the answer, or null when MusicBrainz has nothing for it; throws when it stays busy.
+async function mbGet(path, params, { signal, fetchImpl = fetch, gap = 1100 } = {}) {
+  // URLSearchParams writes spaces as "+", which is also how MusicBrainz separates inc=genres+releases.
+  const url = `${MB}/${path}?${new URLSearchParams({ ...params, fmt: 'json' })}`;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const start = Math.max(Date.now(), mbNext);
+    mbNext = start + gap;
+    await sleep(start - Date.now(), signal);
+    let res = null;
+    try { res = await fetchImpl(url, { signal, headers: { Accept: 'application/json' } }); }
+    catch (e) { if (e.name === 'AbortError') throw e; }
+    if (res?.ok) return res.json();
+    if (res && res.status !== 503 && res.status !== 429) return null;
+    await sleep(gap * 2 * (attempt + 1), signal);
+  }
+  throw Object.assign(new Error('MusicBrainz is busy right now.'), { name: 'Busy' });
+}
+
+const lucene = (x) => String(x).replace(/[\\"]/g, '\\$&');
+// Only words go into a MusicBrainz search: a stray symbol ("MOTOMAMI +") can make it find nothing.
+const queryWords = (x) => String(x).replace(/[^\p{L}\p{N}'’.,\s]+/gu, ' ').replace(/\s+/g, ' ').trim();
+
+// The MusicBrainz album that matches an album from Apple's catalog: the same title (ignoring
+// editions like "Deluxe") and an artist in common. Full albums beat EPs and compilations.
+export function pickReleaseGroup(groups, album) {
+  const title = norm(cleanTitle(album.title));
+  const artist = ` ${norm(album.artist)} `;
+  let best = null;
+  for (const g of groups || []) {
+    if (!title || norm(cleanTitle(g.title)) !== title) continue;
+    const credits = (g['artist-credit'] || []).map((c) => norm(c.name || c.artist?.name)).filter(Boolean);
+    if (!credits.some((x) => artist.includes(` ${x} `) || ` ${x} `.includes(artist))) continue;
+    let score = g['primary-type'] === 'Album' ? 20 : g['primary-type'] === 'EP' ? 10 : 0;
+    if (album.year && String(g['first-release-date'] || '').startsWith(String(album.year))) score += 15;
+    if ((g['secondary-types'] || []).length) score -= 15;
+    if (!best || score > best.score) best = { ...g, score };
+  }
+  return best;
+}
+
+// MusicBrainz names languages with three-letter codes ("spa") and countries with two ("ML").
+// A few names are changed to match the app's own lists.
+const LANGUAGE_NAMES = { zxx: 'Instrumental', mul: 'Multiple languages', cmn: 'Mandarin', zho: 'Chinese', fas: 'Farsi', per: 'Farsi' };
+export function languageName(code) {
+  const c = String(code || '').toLowerCase();
+  if (!/^[a-z]{3}$/.test(c) || c === 'und' || c === 'mis') return '';
+  if (c in LANGUAGE_NAMES) return LANGUAGE_NAMES[c];
+  try {
+    const name = new Intl.DisplayNames(['en'], { type: 'language' }).of(c);
+    return name && name.toLowerCase() !== c && name !== 'root' ? name : '';
+  } catch { return ''; }
+}
+const COUNTRY_NAMES = { CD: 'Congo (DRC)', CG: 'Congo', PS: 'Palestine', HK: 'Hong Kong', MO: 'Macau', TR: 'Turkey',
+  MM: 'Myanmar', XW: '', XE: '', XU: '', XG: '' };
+export function countryName(code) {
+  const c = String(code || '').toUpperCase();
+  if (!/^[A-Z]{2}$/.test(c)) return '';
+  if (c in COUNTRY_NAMES) return COUNTRY_NAMES[c];
+  try {
+    const name = new Intl.DisplayNames(['en'], { type: 'region' }).of(c);
+    return name && name !== c ? name.replace(/\s*&\s*/g, ' and ') : '';
+  } catch { return ''; }
+}
+
+// Names as broad as Apple's genres, so they don't count as finer ones.
+const BROAD = new Set(['pop', 'rock', 'electronic', 'electronica', 'hip hop', 'rap', 'jazz', 'folk', 'latin', 'world',
+  'world music', 'alternative', 'r&b', 'soul', 'blues', 'country', 'classical', 'dance', 'metal', 'punk', 'indie',
+  'experimental', 'singer-songwriter', 'reggae', 'soundtrack']);
+
+// Up to three finer genres, from the votes MusicBrainz users gave the album. When those are few,
+// the artist's genres help decide.
+export function pickStyles(albumGenres, artistGenres) {
+  const votes = new Map();
+  const add = (list, weight) => {
+    for (const g of list || []) {
+      const name = String(g?.name || '').trim().toLowerCase();
+      if (name && name.length <= 40 && !BROAD.has(name)) votes.set(name, (votes.get(name) || 0) + (Number(g.count) || 1) * weight);
+    }
+  };
+  add(albumGenres, 2);
+  const thin = (albumGenres || []).length < 2 || !(albumGenres || []).some((g) => Number(g.count) >= 2);
+  if (thin) add(artistGenres, 1);
+  return [...votes].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).slice(0, 3).map(([name]) => name);
+}
+
+function mostCommon(codes) {
+  const n = new Map();
+  for (const c of codes) if (c && c !== 'und' && c !== 'mis') n.set(c, (n.get(c) || 0) + 1);
+  let best = null;
+  for (const [c, k] of n) if (best === null || k > n.get(best) || (best === 'mul' && k === n.get(best))) best = c;
+  return best;
+}
+
+const factsFound = new Map(); // title|artist → what MusicBrainz said, for this visit
+
+// The album's country (where the artist is from), language and finer genres. Returns blanks with
+// found: false when MusicBrainz doesn't know the album, and null when it's busy or out of reach.
+export async function albumFacts(album, opts = {}) {
+  const none = { country: '', language: '', styles: [], found: false };
+  const title = cleanTitle(album?.title) || album?.title;
+  if (!title || !album.artist) return none;
+  const key = `${norm(title)}|${norm(album.artist)}`;
+  if (factsFound.has(key)) return factsFound.get(key);
+  try {
+    const query = `releasegroup:"${lucene(queryWords(title))}" AND artist:"${lucene(queryWords(firstArtist(album.artist)))}"`;
+    const search = await mbGet('release-group', { query, limit: '10' }, opts);
+    const group = pickReleaseGroup(search?.['release-groups'], album);
+    let out = none;
+    if (group) {
+      const rg = await mbGet(`release-group/${group.id}`, { inc: 'genres releases' }, opts);
+      const artistId = group['artist-credit']?.[0]?.artist?.id;
+      const artist = artistId ? await mbGet(`artist/${artistId}`, { inc: 'genres' }, opts) : null;
+      out = {
+        country: countryName(artist?.country),
+        language: languageName(mostCommon((rg?.releases || []).map((r) => r['text-representation']?.language))),
+        styles: pickStyles(rg?.genres, artist?.genres),
+        found: true,
+      };
+    }
+    factsFound.set(key, out);
+    return out;
+  } catch (e) {
+    if (e.name === 'AbortError') throw e;
+    return null;
+  }
+}

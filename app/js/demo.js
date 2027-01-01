@@ -120,6 +120,30 @@ export async function createDemoBackend() {
         p_album: ids[title], p: null, p_score: score, p_favorite_track: fav, p_would_relisten: again, p_body: body, p_withdraw: withdraw,
       });
     }
+    // Albums heard outside the club, with the details MusicBrainz adds, so the stats have something to show.
+    const own = (title, artist, year, genre, country, language, styles, tracks, minutes) => ({
+      title, artist, year, genre, country, language, styles, track_count: tracks, duration_ms: minutes * 60000,
+      tracks: [], cover_url: '', facts_checked: true,
+    });
+    const firsts = [
+      ['Henri', own('Blonde', 'Frank Ocean', 2016, 'R&B/Soul', 'United States', 'English', ['alternative r&b', 'art pop'], 17, 60), 9.1, 'Self Control', true],
+      ['Henri', own('MOTOMAMI', 'ROSALÍA', 2022, 'Latin', 'Spain', 'Spanish', ['flamenco', 'reggaeton', 'art pop'], 16, 42), 7.8, 'SAOKO', true],
+      ['Maya', own('Homogenic', 'Björk', 1997, 'Electronic', 'Iceland', 'English', ['art pop', 'trip hop'], 10, 43), 9, 'Jóga', true],
+      ['Sam', own('Amassakoul', 'Tinariwen', 2004, 'World', 'Mali', 'Tamashek', ['desert blues', 'tishoumaren'], 11, 55), 7.4, '', null],
+      ['Priya', own('Juno', 'Remi Wolf', 2022, 'Alternative', 'United States', 'English', ['funk pop', 'indie pop'], 13, 41), 6.2, 'Quiet on Set', false],
+    ];
+    for (const [who, album, score, fav, again] of firsts) {
+      await rpcAs(byName[who], 'log_listen', {
+        p_album: null, p: album, p_score: score, p_favorite_track: fav, p_would_relisten: again, p_body: '', p_withdraw: false,
+      });
+    }
+    const all = Object.fromEntries((await db.query('select title, id from public.albums')).rows.map((r) => [r.title, r.id]));
+    const seconds = [['Maya', 'MOTOMAMI', 8.6], ['Maya', 'Blonde', 8.2], ['Theo', 'Blonde', 8], ['Henri', 'Homogenic', 6.9], ['Henri', 'Juno', 7]];
+    for (const [who, title, score] of seconds) {
+      await rpcAs(byName[who], 'log_listen', {
+        p_album: all[title], p: null, p_score: score, p_favorite_track: '', p_would_relisten: null, p_body: '', p_withdraw: false,
+      });
+    }
   }
 
   await install();

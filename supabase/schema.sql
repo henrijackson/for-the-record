@@ -55,6 +55,10 @@ create table if not exists public.albums (
 );
 -- Albums someone logged for themselves are kept too, outside the pool.
 alter table public.albums add column if not exists in_pool boolean not null default true;
+-- Finer genres than Apple's (up to three, like "desert blues"), and when MusicBrainz was last asked
+-- for the album's country, language and genres (see fill_album_facts).
+alter table public.albums add column if not exists styles text[] not null default '{}' check (cardinality(styles) <= 3);
+alter table public.albums add column if not exists facts_checked_at timestamptz;
 create unique index if not exists albums_spotify_id_key on public.albums (spotify_id);
 create unique index if not exists albums_apple_id_key on public.albums (apple_id);
 
@@ -260,7 +264,7 @@ create or replace function public.album_json(a public.albums, p_full boolean def
 language sql stable set search_path = public, pg_temp as $$
   select jsonb_build_object(
     'id', a.id, 'title', a.title, 'artist', a.artist, 'year', a.year, 'genre', a.genre,
-    'country', a.country, 'language', a.language, 'cover_url', a.cover_url,
+    'country', a.country, 'language', a.language, 'styles', to_jsonb(a.styles), 'cover_url', a.cover_url,
     'spotify_id', a.spotify_id,
     'spotify_url', case when a.spotify_id is null then null else 'https://open.spotify.com/album/' || a.spotify_id end,
     'apple_id', a.apple_id, 'track_count', a.track_count, 'duration_ms', a.duration_ms,
@@ -529,9 +533,32 @@ begin
   return v_member;
 end $$;
 
+-- Finer genres as the app sends them (a list of names): trimmed, lowercase, no repeats, at most three.
+create or replace function public.styles_from(p jsonb) returns text[]
+language sql immutable set search_path = public, pg_temp as $$
+  select coalesce(array_agg(d.x order by d.o), '{}') from (
+    select s.x, min(s.o) as o
+      from (select lower(btrim(t.e)) as x, t.o
+              from jsonb_array_elements_text(case when jsonb_typeof(p) = 'array' then p else '[]'::jsonb end)
+                   with ordinality as t(e, o)) s
+     where s.x <> ''
+     group by s.x
+     order by min(s.o)
+     limit 3) d
+$$;
+
 create or replace function public.check_album_text(p jsonb) returns void
 language plpgsql immutable set search_path = public, pg_temp as $$
 begin
+  if jsonb_typeof(p->'styles') = 'array' then
+    if jsonb_array_length(p->'styles') > 3 then raise exception 'Up to three finer genres, please.'; end if;
+    if exists (select 1 from jsonb_array_elements(p->'styles') e
+                where jsonb_typeof(e) <> 'string' or char_length(e #>> '{}') > 40) then
+      raise exception 'Keep each finer genre to 40 characters or fewer.';
+    end if;
+  elsif p ? 'styles' and jsonb_typeof(p->'styles') <> 'null' then
+    raise exception 'Finer genres should be a list.';
+  end if;
   if char_length(coalesce(p->>'pitch', '')) > 200 then raise exception 'Keep the pitch to 200 characters or fewer.'; end if;
   if char_length(coalesce(p->>'genre', '')) > 60 then raise exception 'Keep the genre to 60 characters or fewer.'; end if;
   if char_length(coalesce(p->>'country', '')) > 60 then raise exception 'Keep the country to 60 characters or fewer.'; end if;
@@ -676,6 +703,8 @@ begin
       genre = coalesce(nullif(btrim(coalesce(p->>'genre', '')), ''), genre),
       country = coalesce(nullif(btrim(coalesce(p->>'country', '')), ''), country),
       language = coalesce(nullif(btrim(coalesce(p->>'language', '')), ''), language),
+      styles = case when cardinality(styles) = 0 then styles_from(p->'styles') else styles end,
+      facts_checked_at = case when p->>'facts_checked' = 'true' then clock() else facts_checked_at end,
       cover_url = case when cover_url = '' then left(v_cover, 500) else cover_url end,
       spotify_id = coalesce(spotify_id, v_spotify),
       apple_id = coalesce(apple_id, v_apple),
@@ -688,12 +717,13 @@ begin
   end if;
 
   insert into albums (title, artist, year, genre, country, language, cover_url, spotify_id, apple_id,
-                      track_count, duration_ms, tracks, pitch, suggested_by)
+                      track_count, duration_ms, tracks, pitch, suggested_by, styles, facts_checked_at)
   values (v_title, v_artist, v_year,
           btrim(coalesce(p->>'genre', '')), btrim(coalesce(p->>'country', '')), btrim(coalesce(p->>'language', '')),
           left(v_cover, 500), v_spotify, v_apple, v_track_count, v_duration,
           case when jsonb_typeof(p->'tracks') = 'array' then p->'tracks' else '[]'::jsonb end,
-          btrim(coalesce(p->>'pitch', '')), v_member.user_id);
+          btrim(coalesce(p->>'pitch', '')), v_member.user_id,
+          styles_from(p->'styles'), case when p->>'facts_checked' = 'true' then clock() end);
   return get_state();
 end $$;
 
@@ -730,6 +760,7 @@ begin
     country = case when p ? 'country' then btrim(coalesce(p->>'country', '')) else country end,
     language = case when p ? 'language' then btrim(coalesce(p->>'language', '')) else language end,
     pitch = case when p ? 'pitch' then btrim(coalesce(p->>'pitch', '')) else pitch end,
+    styles = case when p ? 'styles' then styles_from(p->'styles') else styles end,
     spotify_id = case when p ? 'spotify_id' then v_spotify else spotify_id end
   where id = p_album;
   return get_state();
@@ -952,14 +983,23 @@ begin
       or (lower(a.title) = lower(v_title) and lower(a.artist) = lower(v_artist) and a.year is not distinct from v_year)
    order by exists (select 1 from weeks w where w.album_id = a.id) desc, a.in_pool desc
    limit 1;
-  if v_id is not null then return v_id; end if;
+  if v_id is not null then
+    -- Fill in whatever the album is missing (country, language, finer genres), never overwriting.
+    update albums set
+      country = case when country = '' then btrim(coalesce(p->>'country', '')) else country end,
+      language = case when language = '' then btrim(coalesce(p->>'language', '')) else language end,
+      styles = case when cardinality(styles) = 0 then styles_from(p->'styles') else styles end,
+      facts_checked_at = case when p->>'facts_checked' = 'true' then clock() else facts_checked_at end
+    where id = v_id and (country = '' or language = '' or cardinality(styles) = 0 or p->>'facts_checked' = 'true');
+    return v_id;
+  end if;
   insert into albums (title, artist, year, genre, country, language, cover_url, spotify_id, apple_id,
-                      track_count, duration_ms, tracks, pitch, suggested_by, in_pool)
+                      track_count, duration_ms, tracks, pitch, suggested_by, in_pool, styles, facts_checked_at)
   values (v_title, v_artist, v_year,
           btrim(coalesce(p->>'genre', '')), btrim(coalesce(p->>'country', '')), btrim(coalesce(p->>'language', '')),
           left(v_cover, 500), v_spotify, v_apple, v_track_count, v_duration,
           case when jsonb_typeof(p->'tracks') = 'array' then p->'tracks' else '[]'::jsonb end,
-          '', p_by, false)
+          '', p_by, false, styles_from(p->'styles'), case when p->>'facts_checked' = 'true' then clock() end)
   returning id into v_id;
   return v_id;
 end $$;
@@ -985,6 +1025,11 @@ begin
                           from (select e.user_id, min(e.at) as at from album_entries(al.id) e group by e.user_id) x
                           join members m on m.user_id = x.user_id),
           'mine', (select e.score from album_entries(al.id) e where e.user_id = v_me order by e.kind desc limit 1),
+          'scores', case when st.unlocked and not st.sealed then
+              (select coalesce(jsonb_agg(x.score order by x.score desc), '[]'::jsonb) from (
+                 select distinct on (e.user_id) e.score from album_entries(al.id) e
+                  where e.user_id <> v_me order by e.user_id, e.kind desc) x)
+            else '[]'::jsonb end,
           'average', case when st.unlocked and not st.sealed then
               (select round(avg(e.score), 1) from album_entries(al.id) e
                 where e.kind = case when st.status = 'club' then 'review' else 'listen' end) end
@@ -1231,6 +1276,199 @@ begin
     perform forget_album(v_id);
   end if;
   return jsonb_build_object('album_id', v_id, 'records', get_records());
+end $$;
+
+-- =====================================================================
+-- Album details from MusicBrainz
+-- =====================================================================
+-- The app looks up an album's country, language and finer genres on MusicBrainz (from the phone,
+-- see app/js/music.js) and sends them here. Blanks get filled in; nothing anyone typed is overwritten.
+
+create or replace function public.fill_album_facts(p_album uuid, p jsonb) returns void
+language plpgsql volatile security definer set search_path = public, pg_temp as $$
+begin
+  perform require_member();
+  p := coalesce(p, '{}'::jsonb);
+  perform check_album_text(p);
+  update albums set
+    country = case when country = '' then btrim(coalesce(p->>'country', '')) else country end,
+    language = case when language = '' then btrim(coalesce(p->>'language', '')) else language end,
+    styles = case when cardinality(styles) = 0 then styles_from(p->'styles') else styles end,
+    facts_checked_at = clock()
+  where id = p_album;
+end $$;
+
+-- Admin: albums still missing a country, language or finer genres, that MusicBrainz hasn't been
+-- asked about in the last 30 days.
+create or replace function public.albums_missing_facts() returns jsonb
+language plpgsql stable security definer set search_path = public, pg_temp as $$
+begin
+  perform require_admin();
+  return coalesce((
+    select jsonb_agg(jsonb_build_object('id', a.id, 'title', a.title, 'artist', a.artist, 'year', a.year) order by a.created_at)
+      from albums a
+     where (a.country = '' or a.language = '' or cardinality(a.styles) = 0)
+       and (a.facts_checked_at is null or a.facts_checked_at < clock() - interval '30 days')), '[]'::jsonb);
+end $$;
+
+-- =====================================================================
+-- Stats
+-- =====================================================================
+-- The same rule as Records: your own scores always count; anyone else's only for albums you've
+-- scored yourself, and never while an album is sealed (waiting in the pool, or this week's before
+-- the reveal). Counts like albums, minutes and languages use everything the club can see.
+
+-- How many scores fall in each whole number, 0 to 10 (a 7.9 counts as a 7; only a 10.0 is a 10).
+create or replace function public.score_hist(p numeric[]) returns jsonb
+language sql immutable set search_path = public, pg_temp as $$
+  select jsonb_agg((select count(*) from unnest(p) s where least(floor(s), 10) = b.i) order by b.i)
+    from generate_series(0, 10) b(i)
+$$;
+
+-- How varied a set of albums is: genres, finer genres, decades, countries and languages, with counts.
+create or replace function public.variety_json(p_albums uuid[]) returns jsonb
+language sql stable set search_path = public, pg_temp as $$
+  with a as (select * from albums where id = any(p_albums))
+  select jsonb_build_object(
+    'albums', (select count(*) from a),
+    'genres', (select coalesce(jsonb_agg(jsonb_build_object('name', x.k, 'n', x.n) order by x.n desc, x.k), '[]'::jsonb)
+                 from (select a.genre as k, count(*) as n from a where a.genre <> '' group by a.genre) x),
+    'styles', (select coalesce(jsonb_agg(jsonb_build_object('name', x.k, 'n', x.n) order by x.n desc, x.k), '[]'::jsonb)
+                 from (select s.k, count(*) as n from a, unnest(a.styles) as s(k) group by s.k
+                        order by count(*) desc, s.k limit 12) x),
+    'decades', (select coalesce(jsonb_agg(jsonb_build_object('name', x.k, 'n', x.n) order by x.k), '[]'::jsonb)
+                 from (select (a.year / 10 * 10)::text || 's' as k, count(*) as n from a where a.year is not null group by 1) x),
+    'countries', (select coalesce(jsonb_agg(jsonb_build_object('name', x.k, 'n', x.n) order by x.n desc, x.k), '[]'::jsonb)
+                 from (select a.country as k, count(*) as n from a where a.country <> '' group by a.country) x),
+    'languages', (select coalesce(jsonb_agg(jsonb_build_object('name', x.k, 'n', x.n) order by x.n desc, x.k), '[]'::jsonb)
+                 from (select a.language as k, count(*) as n from a where a.language <> '' group by a.language) x))
+$$;
+
+-- Everything on the stats page, for the caller. p_scope 'club' keeps to the club's picks.
+create or replace function public.get_stats(p_scope text default 'all') returns jsonb
+language plpgsql stable security definer set search_path = public, pg_temp as $$
+declare
+  v_member members := require_member();
+  v_me uuid := v_member.user_id;
+  v_club boolean := coalesce(p_scope, 'all') = 'club';
+begin
+  if coalesce(p_scope, 'all') not in ('all', 'club') then raise exception 'There''s no stats view called %.', p_scope; end if;
+  return (
+    with
+    -- One score per person per album: their club review if they wrote one, otherwise their listen.
+    ent as (
+      select distinct on (e.album_id, e.user_id) e.album_id, e.user_id, e.score, e.kind, e.would_relisten, e.at
+        from (
+          select l.album_id, l.user_id, l.score, 'listen'::text as kind, l.would_relisten, l.updated_at as at
+            from listens l
+          union all
+          select w.album_id, r.user_id, r.score, 'review'::text, r.would_relisten, r.submitted_at
+            from reviews r join weeks w on w.id = r.week_id
+           where r.submitted_at is not null and r.score is not null and w.revealed_at is not null and w.album_id is not null
+        ) e
+       order by e.album_id, e.user_id, (e.kind = 'review') desc
+    ),
+    alb as (
+      select a.id, a.title, a.artist, a.cover_url, a.duration_ms, a.track_count, a.language, w.id as week_id,
+             (w.id is null and a.in_pool) or (w.id is not null and w.revealed_at is null) as sealed,
+             exists (select 1 from ent where ent.album_id = a.id and ent.user_id = v_me) as unlocked
+        from albums a left join weeks w on w.album_id = a.id
+       where exists (select 1 from ent where ent.album_id = a.id)
+    ),
+    sc as (
+      select ent.*, alb.title, alb.artist, alb.cover_url, alb.duration_ms, alb.track_count, alb.language,
+             alb.week_id, alb.sealed, alb.unlocked
+        from ent join alb on alb.id = ent.album_id
+       where not v_club or alb.week_id is not null
+    ),
+    mine as (select * from sc where sc.user_id = v_me),
+    seen as (select * from sc where sc.user_id = v_me or (sc.unlocked and not sc.sealed)),
+    top5 as (select * from mine order by mine.score desc, mine.at desc limit 5),
+    -- Club weeks whose scores you can see: revealed, and you've scored the album.
+    wk as (
+      select w.id as week_id, a.id as album_id, a.title, a.artist, a.cover_url, a.suggested_by,
+             avg(r.score) as avg, min(r.score) as lo, max(r.score) as hi, count(*) as n
+        from weeks w join albums a on a.id = w.album_id
+        join reviews r on r.week_id = w.id and r.submitted_at is not null and r.score is not null
+       where w.revealed_at is not null
+         and exists (select 1 from ent where ent.album_id = a.id and ent.user_id = v_me)
+       group by w.id, a.id
+    ),
+    best as (select * from wk order by wk.avg desc, wk.week_id desc
+              limit greatest(1, least(3, (select count(*) from wk) / 2)))
+    select jsonb_build_object(
+      'scope', case when v_club then 'club' else 'all' end,
+      'scores', jsonb_build_object(
+        'n', (select count(*) from seen), 'avg', (select round(avg(seen.score), 1) from seen),
+        'hist', score_hist(array(select seen.score from seen)),
+        'my_n', (select count(*) from mine), 'my_avg', (select round(avg(mine.score), 1) from mine),
+        'my_hist', score_hist(array(select mine.score from mine))),
+      'me', (select jsonb_build_object(
+        'albums', count(*),
+        'club', count(*) filter (where mine.week_id is not null),
+        'own', count(*) filter (where mine.week_id is null),
+        'minutes', round(coalesce(sum(mine.duration_ms), 0) / 60000.0),
+        'tracks', coalesce(sum(mine.track_count), 0),
+        'no_length', count(*) filter (where mine.duration_ms is null),
+        'relisten_yes', count(*) filter (where mine.would_relisten),
+        'relisten_answered', count(*) filter (where mine.would_relisten is not null)) from mine),
+      'top', (select coalesce(jsonb_agg(jsonb_build_object('id', t.album_id, 'title', t.title, 'artist', t.artist,
+                'cover_url', t.cover_url, 'score', t.score) order by t.score desc, t.at desc), '[]'::jsonb) from top5 t),
+      'bottom', (select coalesce(jsonb_agg(jsonb_build_object('id', b.album_id, 'title', b.title, 'artist', b.artist,
+                'cover_url', b.cover_url, 'score', b.score) order by b.score, b.at desc), '[]'::jsonb)
+                 from (select * from mine where mine.album_id not in (select top5.album_id from top5)
+                        order by mine.score, mine.at desc limit 3) b),
+      'record', (select jsonb_build_object('weeks', count(*), 'reviewed', count(r.user_id),
+                   'late', count(*) filter (where r.is_late))
+                   from weeks w left join reviews r on r.week_id = w.id and r.user_id = v_me and r.submitted_at is not null
+                  where w.revealed_at is not null and w.album_id is not null and w.ends_at > v_member.joined_at),
+      'variety', jsonb_build_object(
+        'mine', variety_json(array(select mine.album_id from mine)),
+        'club', variety_json(array(select distinct sc.album_id from sc))),
+      'members', (select coalesce(jsonb_agg(x.j order by x.shared desc, x.name), '[]'::jsonb) from (
+        select m.display_name as name, sh.n as shared, jsonb_build_object(
+            'user_id', m.user_id, 'name', m.display_name,
+            'albums', (select count(*) from sc where sc.user_id = m.user_id),
+            'minutes', (select round(coalesce(sum(sc.duration_ms), 0) / 60000.0) from sc where sc.user_id = m.user_id),
+            'languages', (select count(distinct sc.language) from sc
+                           where sc.user_id = m.user_id and sc.language not in ('', 'Instrumental', 'Multiple languages')),
+            'shared', sh.n, 'their_avg', sh.their_avg, 'my_avg', sh.my_avg,
+            'match', case when sh.n >= 3 then greatest(0, round(100 - 10 * sh.gap))::int end,
+            'far', (select jsonb_build_object('id', t.album_id, 'title', t.title, 'theirs', t.score, 'mine', y.score)
+                      from sc t join mine y on y.album_id = t.album_id
+                     where t.user_id = m.user_id and not t.sealed
+                     order by abs(t.score - y.score) desc, t.at desc limit 1)) as j
+          from members m
+          cross join lateral (
+            select count(*) as n, round(avg(t.score), 1) as their_avg, round(avg(y.score), 1) as my_avg,
+                   avg(abs(t.score - y.score)) as gap
+              from sc t join mine y on y.album_id = t.album_id
+             where t.user_id = m.user_id and not t.sealed) sh
+         where m.user_id <> v_me) x),
+      'club', jsonb_build_object(
+        'weeks', (select count(*) from wk),
+        'best', (select coalesce(jsonb_agg(jsonb_build_object('week', b.week_id, 'id', b.album_id, 'title', b.title,
+                   'artist', b.artist, 'cover_url', b.cover_url, 'avg', round(b.avg, 1)) order by b.avg desc, b.week_id desc), '[]'::jsonb)
+                   from best b),
+        'worst', (select coalesce(jsonb_agg(jsonb_build_object('week', b.week_id, 'id', b.album_id, 'title', b.title,
+                   'artist', b.artist, 'cover_url', b.cover_url, 'avg', round(b.avg, 1)) order by b.avg, b.week_id desc), '[]'::jsonb)
+                   from (select * from wk where wk.week_id not in (select best.week_id from best)
+                          order by wk.avg, wk.week_id desc limit greatest(1, least(3, (select count(*) from wk) / 2))) b),
+        'divisive', (select jsonb_build_object('week', d.week_id, 'id', d.album_id, 'title', d.title, 'lo', d.lo, 'hi', d.hi)
+                       from wk d where d.n >= 2 order by d.hi - d.lo desc, d.week_id desc limit 1),
+        'critics', (select coalesce(jsonb_agg(jsonb_build_object('user_id', c.user_id, 'name', c.name,
+                      'diff', round(c.diff, 1), 'weeks', c.n) order by c.diff, c.name), '[]'::jsonb)
+                      from (select r.user_id, m.display_name as name, avg(r.score - wk.avg) as diff, count(*) as n
+                              from wk join reviews r on r.week_id = wk.week_id and r.submitted_at is not null and r.score is not null
+                              join members m on m.user_id = r.user_id
+                             group by r.user_id, m.display_name) c),
+        'suggesters', (select coalesce(jsonb_agg(jsonb_build_object('user_id', g.user_id, 'name', g.name,
+                      'avg', round(g.avg, 1), 'weeks', g.n) order by g.avg desc, g.name), '[]'::jsonb)
+                      from (select wk.suggested_by as user_id, m.display_name as name, avg(wk.avg) as avg, count(*) as n
+                              from wk join members m on m.user_id = wk.suggested_by
+                             group by wk.suggested_by, m.display_name) g))
+    )
+  );
 end $$;
 
 -- =====================================================================
@@ -1677,6 +1915,9 @@ grant execute on function
   public.spotify_albums(text),
   public.get_records(),
   public.get_album_detail(uuid),
+  public.get_stats(text),
+  public.fill_album_facts(uuid, jsonb),
+  public.albums_missing_facts(),
   public.log_listen(uuid, jsonb, numeric, text, boolean, text, boolean),
   public.delete_listen(uuid),
   public.restore_listen(uuid, bigint),

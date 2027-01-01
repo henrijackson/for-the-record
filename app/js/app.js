@@ -9,7 +9,7 @@ import {
 } from './ui.js';
 import {
   art, isAppleArt, cleanTitle, searchAlbums, albumTracks, parseSpotify, isShortSpotifyLink, spotifyInfo,
-  spotifySearch, spotifyLink, findOnSpotify, spotifyAlbumUrl,
+  spotifySearch, spotifyLink, findOnSpotify, spotifyAlbumUrl, albumFacts,
 } from './music.js';
 import { coverAccent, setAccent, DEFAULT_ACCENT } from './color.js';
 import { pushStatus, enablePush, disablePush, refreshPush } from './push.js';
@@ -243,6 +243,7 @@ const coverImg = (a, cls, src = a.cover_url, lazy = true) => (src
   : html`<div class="${cls} cover-blank" aria-hidden="true"><span>${initials(a.title)}</span></div>`);
 const albumMeta = (a) => html`
   <p class="album-meta">${[a.year, a.genre, a.country, a.language].filter(Boolean).join(' · ')}</p>
+  ${a.styles?.length ? html`<p class="album-meta styles">${a.styles.join(' · ')}</p>` : ''}
   ${a.track_count || a.duration_ms
     ? html`<p class="album-meta">${[a.track_count && plural(a.track_count, 'track'), duration(a.duration_ms)].filter(Boolean).join(' · ')}</p>`
     : ''}`;
@@ -1018,7 +1019,212 @@ function viewRecords() {
       })}
     </div>
     ${all.length ? recFilterBar(all) : ''}
+    ${recStrip(list, f.filter)}
     ${list.length ? html`<ul class="pool-list">${list.map(recordRow)}</ul>` : html`<p class="empty">${recEmpty(all)}</p>`}`;
+}
+
+// --- Scores at a glance, and the stats page ---
+
+const mean = (xs) => (xs.length ? xs.reduce((t, x) => t + x, 0) / xs.length : null);
+const bins = (xs) => { const b = Array(11).fill(0); for (const x of xs) b[Math.min(Math.floor(Number(x)), 10)] += 1; return b; };
+
+// A 0–10 chart: one bar per whole score, your share of each bar in the accent color.
+function histBars(mine, total, cls) {
+  const max = Math.max(...total, 1);
+  const label = `Scores from 0 to 10: ${total.join(', ')}${mine.some(Boolean) ? `; yours: ${mine.join(', ')}` : ''}`;
+  return html`<span class="hist ${cls}" role="img" aria-label="${label}">${total.map((t, i) => html`
+    <span class="hb${t ? '' : ' none'}" style="height:${Math.max(cls === 'mini' ? 8 : 3, Math.round((t / max) * 100))}%">${t
+      ? html`<span class="hb-you" style="height:${Math.round((mine[i] / t) * 100)}%"></span>` : ''}</span>`)}</span>`;
+}
+
+// The slim strip at the top of Records: the average and spread of the scores you may see in this view.
+// Your own scores always count; anyone else's once you've scored the album yourself.
+function recStrip(list, filter) {
+  if (filter === 'notyet' || filter === 'saved') {
+    return list.length ? html`<p class="rec-strip-note">Scores show once you’ve heard these.</p>` : '';
+  }
+  const mine = list.filter((r) => r.unlocked && r.mine != null).map((r) => Number(r.mine));
+  const others = filter === 'mine' ? [] : list.flatMap((r) => (r.scores || []).map(Number));
+  const every = [...mine, ...others];
+  if (!every.length) return '';
+  const showYou = filter !== 'mine' && mine.length > 0 && others.length > 0;
+  return html`
+    <button type="button" class="rec-strip" data-act="stats" data-scope="${filter === 'club' ? 'club' : 'all'}" aria-label="Open stats">
+      <span class="rs-text">
+        <span class="rs-top"><b>${score1(mean(every))}</b><small>${filter === 'mine' ? 'your average' : 'average'}</small></span>
+        <small>${filter === 'mine' ? plural(mine.length, 'score') : plural(every.length, 'score')}${showYou
+          ? html` · <span class="you">you ${score1(mean(mine))}</span>` : ''}</small>
+      </span>
+      <span class="rs-chart"><small>0</small>${histBars(bins(mine), bins(every), 'mini')}<small>10</small></span>
+      ${I.chevron}
+    </button>`;
+}
+
+async function openStats(scope = 'all') {
+  app.statsScope = scope;
+  sheet('stats', statsSheet, { label: 'Stats' });
+  await loadStats();
+}
+async function loadStats() {
+  const scope = app.statsScope;
+  try {
+    const st = await app.backend.rpc('get_stats', { p_scope: scope });
+    if (app.statsScope === scope) app.stats = st;
+  } catch (e) {
+    return toast(e.message, 'error');
+  }
+  if (app.sheet?.kind === 'stats' && sheetIsOpen()) setHTML(sheetBody(), statsSheet());
+}
+
+const hoursMinutes = (min) => duration(Number(min) * 60000) || '0 min';
+const signed = (x) => `${x > 0 ? '+' : x < 0 ? '−' : ''}${Math.abs(x).toFixed(1)}`;
+const OTHER_LANGUAGES = ['Instrumental', 'Multiple languages'];
+
+function statsSheet() {
+  const scope = app.statsScope || 'all';
+  const st = app.stats?.scope === scope ? app.stats : null;
+  return html`
+    <div class="stats">
+      ${sheetTop('Stats')}
+      <div class="chip-row" role="group" aria-label="Which listening">
+        ${[['all', 'All listening'], ['club', 'Club picks']].map(([k, label]) => html`
+          <button type="button" class="chip-btn" data-act="stats-scope" data-v="${k}" aria-pressed="${String(scope === k)}">${label}</button>`)}
+      </div>
+      ${st ? html`${statsScores(st)}${statsMe(st)}${statsFavorites(st)}${statsVariety(st)}${statsMembers(st)}${statsClub(st)}`
+        : html`<p class="empty">Adding it all up…</p>`}
+    </div>`;
+}
+
+function statsScores(st) {
+  const sc = st.scores;
+  if (!sc.n) {
+    return html`<div class="stats-card"><p class="fine">No scores yet. ${st.scope === 'club'
+      ? 'Review this week’s album, and the club’s scores land here after the reveal.'
+      : 'Log a listen or review this week’s album, and your scores land here.'}</p></div>`;
+  }
+  const others = sc.n > sc.my_n;
+  return html`
+    <div class="stats-card">
+      <div class="sc-head">
+        <b>${score1(sc.avg)}</b><span>average · ${plural(sc.n, 'score')}</span>
+        ${others && sc.my_n ? html`<span class="sc-you">you <b>${score1(sc.my_avg)}</b></span>` : ''}
+      </div>
+      ${histBars(sc.my_hist, sc.hist, 'big')}
+      <div class="hist-labels" aria-hidden="true">${Array.from({ length: 11 }, (_, i) => html`<span>${i}</span>`)}</div>
+      ${others ? html`<div class="hist-legend"><span><i class="k-you"></i>You</span><span><i class="k-rest"></i>Everyone else</span></div>` : ''}
+      <p class="fine">Everyone else’s scores count once you’ve scored the album yourself.</p>
+    </div>`;
+}
+
+function statsMe(st) {
+  const m = st.me;
+  const sc = st.scores;
+  const diff = sc.my_n && sc.n > sc.my_n ? Number(sc.my_avg) - Number(sc.avg) : null;
+  const tile = (label, value, sub) => html`<div class="tile"><small>${label}</small><b>${value}</b><span>${sub}</span></div>`;
+  const rec = st.record;
+  return html`
+    <h3 class="stats-h">Your numbers</h3>
+    <div class="tiles two">
+      ${tile('Albums', m.albums, st.scope === 'club' ? 'club picks' : `${m.club} club · ${m.own} your own`)}
+      ${tile('Time listened', hoursMinutes(m.minutes), `${plural(Number(m.tracks), 'track')}${m.no_length ? ` · ${m.no_length} without a length` : ''}`)}
+      ${tile('Your average', score1(sc.my_avg), diff == null ? plural(sc.my_n, 'score')
+        : Math.abs(diff) < 0.05 ? 'same as the club' : `${Math.abs(diff).toFixed(1)} ${diff < 0 ? 'under' : 'over'} the club`)}
+      ${tile('Would listen again', m.relisten_answered ? `${Math.round((m.relisten_yes / m.relisten_answered) * 100)}%` : '–',
+        m.relisten_answered ? `${m.relisten_yes} of ${m.relisten_answered}` : 'not answered yet')}
+    </div>
+    ${rec.weeks ? html`<p class="fine stats-line">Club weeks: you reviewed <b>${rec.reviewed} of ${rec.weeks}</b>${rec.late
+      ? `, ${rec.late} of them late` : ''}.</p>` : ''}`;
+}
+
+function statsFavorites(st) {
+  if (!st.top.length) return '';
+  const row = (a) => html`<li><button type="button" class="stat-row" data-act="record" data-id="${a.id}">
+    <b class="sr-score">${score1(a.score)}</b><span><span>${a.title}</span><small>${a.artist}</small></span></button></li>`;
+  return html`
+    <h3 class="stats-h">Your favorites</h3>
+    <ul class="stat-list">${st.top.map(row)}</ul>
+    ${st.bottom.length ? html`<h3 class="stats-h sub">Least favorites</h3><ul class="stat-list">${st.bottom.map(row)}</ul>` : ''}`;
+}
+
+function statsVariety(st) {
+  const v = st.variety.mine;
+  if (!v.albums) return '';
+  const langs = v.languages.filter((x) => !OTHER_LANGUAGES.includes(x.name));
+  const list = (items) => items.map((x) => `${x.name} ${x.n}`).join(' · ');
+  const club = st.variety.club;
+  const clubLangs = club.languages.filter((x) => !OTHER_LANGUAGES.includes(x.name)).length;
+  const maxGenre = Math.max(...v.genres.map((g) => g.n), 1);
+  return html`
+    <h3 class="stats-h">Variety</h3>
+    <div class="tiles three">
+      <div class="tile"><b>${langs.length}</b><span>${langs.length === 1 ? 'language' : 'languages'}</span></div>
+      <div class="tile"><b>${v.countries.length}</b><span>${v.countries.length === 1 ? 'country' : 'countries'}</span></div>
+      <div class="tile"><b>${v.decades.length}</b><span>${v.decades.length === 1 ? 'decade' : 'decades'}</span></div>
+    </div>
+    ${v.genres.length ? html`<ul class="genre-bars">${v.genres.slice(0, 6).map((g) => html`
+      <li><span>${g.name}</span><span class="gb"><span style="width:${Math.round((g.n / maxGenre) * 100)}%"></span></span><small>${g.n}</small></li>`)}</ul>` : ''}
+    ${v.styles.length ? html`<p class="fine stats-line"><b>Finer genres:</b> ${list(v.styles.slice(0, 8))}</p>` : ''}
+    ${v.languages.length ? html`<p class="fine stats-line"><b>Languages:</b> ${list(v.languages)}</p>` : ''}
+    ${v.countries.length ? html`<p class="fine stats-line"><b>Countries:</b> ${list(v.countries)}</p>` : ''}
+    ${v.decades.length ? html`<p class="fine stats-line"><b>Decades:</b> ${list(v.decades)}</p>` : ''}
+    ${club.albums > v.albums ? html`<p class="fine stats-line">The whole club: ${plural(club.albums, 'album')}, ${plural(clubLangs, 'language')},
+      ${club.countries.length} ${club.countries.length === 1 ? 'country' : 'countries'}.</p>` : ''}`;
+}
+
+function statsMembers(st) {
+  if (!st.members.length) return '';
+  return html`
+    <h3 class="stats-h">You and the others</h3>
+    <ul class="stat-members">${st.members.map((m) => html`
+      <li>
+        <span class="avatar sm" aria-hidden="true">${initials(m.name)}</span>
+        <div>
+          <p class="sm-name"><b>${m.name}</b>${m.match != null ? html`<span class="match">${m.match}% match</span>` : ''}</p>
+          <p class="fine">${[plural(m.albums, 'album'), m.minutes ? hoursMinutes(m.minutes) : '', m.languages ? plural(m.languages, 'language') : ''].filter(Boolean).join(' · ')}</p>
+          <p class="fine">${m.shared
+            ? html`${plural(m.shared, 'album')} in common · ${m.name} ${score1(m.their_avg)}, you ${score1(m.my_avg)}${m.shared < 3 ? ' · the match shows at 3' : ''}`
+            : 'No albums in common yet.'}</p>
+          ${m.far && m.shared >= 2 && Number(m.far.theirs) !== Number(m.far.mine) ? html`<p class="fine">Furthest apart on
+            <button type="button" class="link" data-act="record" data-id="${m.far.id}">${m.far.title}</button>:
+            ${score1(m.far.theirs)} against your ${score1(m.far.mine)}.</p>` : ''}
+        </div>
+      </li>`)}
+    </ul>`;
+}
+
+function statsClub(st) {
+  const c = st.club;
+  const hidden = st.record.weeks - c.weeks;
+  if (!c.weeks) {
+    return html`<h3 class="stats-h">The club</h3><p class="fine">${st.record.weeks
+      ? 'Fills in once you’ve reviewed a club week: the others’ scores stay hidden until you have.'
+      : 'Fills in after the first reveal.'}</p>`;
+  }
+  const meId = me().user_id;
+  const pick = (w) => html`<li><button type="button" class="stat-row" data-act="record" data-id="${w.id}">
+    <b class="sr-score">${score1(w.avg)}</b><span><span>${w.title}</span><small>${w.artist} · week ${w.week}</small></span></button></li>`;
+  const critics = c.critics;
+  const harsh = critics.length > 1 && Number(critics[0].diff) < 0 ? critics[0] : null;
+  const kind = critics.length > 1 && Number(critics[critics.length - 1].diff) > 0 ? critics[critics.length - 1] : null;
+  const who = (x) => (x.user_id === meId ? 'You' : x.name);
+  const mine = critics.find((x) => x.user_id === meId);
+  const best = c.suggesters.length > 1 ? c.suggesters[0] : null;
+  return html`
+    <h3 class="stats-h">The club</h3>
+    <h3 class="stats-h sub">Best picks</h3>
+    <ul class="stat-list">${c.best.map(pick)}</ul>
+    ${c.worst.length ? html`<h3 class="stats-h sub">Least loved</h3><ul class="stat-list">${c.worst.map(pick)}</ul>` : ''}
+    <ul class="stat-facts">
+      ${c.divisive && Number(c.divisive.hi) > Number(c.divisive.lo) ? html`<li><small>Most divisive</small>
+        <span><button type="button" class="link" data-act="record" data-id="${c.divisive.id}">${c.divisive.title}</button>,
+          from ${score1(c.divisive.lo)} to ${score1(c.divisive.hi)}</span></li>` : ''}
+      ${harsh ? html`<li><small>Harshest critic</small><span>${who(harsh)}, ${Math.abs(harsh.diff).toFixed(1)} under the group</span></li>` : ''}
+      ${kind ? html`<li><small>Most generous</small><span>${who(kind)}, ${Math.abs(kind.diff).toFixed(1)} over the group</span></li>` : ''}
+      ${mine && mine !== harsh && mine !== kind ? html`<li><small>You</small><span>${signed(Number(mine.diff))} against the group</span></li>` : ''}
+      ${best ? html`<li><small>Best suggester</small><span>${who(best)}, ${score1(best.avg)} average over ${plural(best.weeks, 'week')}</span></li>` : ''}
+    </ul>
+    ${hidden > 0 ? html`<p class="fine stats-line">Counts the ${plural(c.weeks, 'week')} you’ve reviewed. Add a late review to any
+      other week and it joins in.</p>` : ''}`;
 }
 
 function recFilterBar(all) {
@@ -1114,7 +1320,9 @@ function recordSheet(d) {
       ${sheetTop('')}
       <div class="as-head">
         ${coverImg(d, 'as-cover', d.cover_url, false)}
-        <div><h2 class="album-title sm">${d.title}</h2><p class="album-artist">${d.artist}</p>${albumMeta(d)}</div>
+        <div><h2 class="album-title sm">${d.title}</h2><p class="album-artist">${d.artist}</p>${albumMeta(d)}
+          ${me().is_admin || (d.added_by_me && !club)
+            ? html`<button type="button" class="link as-edit" data-act="edit-record">Edit details</button>` : ''}</div>
       </div>
       <div class="badge-row">
         ${club ? html`<span class="badge mine">Club pick · week ${d.week.id}</span>` : ''}
@@ -1243,8 +1451,28 @@ async function pickForLog(a) {
   app.logging = {
     key: 'l:new', isNew: true, payload, album: payload, existing: null, inPool: false, withdraw: false,
     spotify: app.state.spotify ? findOnSpotify(rpc, payload).catch(() => null) : null,
+    facts: albumFacts(payload).then((f) => { addFacts(payload, f); return f; }).catch(() => null),
   };
   sheet('log', newListenSheet, { label: 'Log a listen' });
+}
+
+// What MusicBrainz found for an album about to be logged, shown on the open sheet.
+function addFacts(payload, f) {
+  if (!f) return;
+  payload.facts_checked = true;
+  if (!f.found) return;
+  payload.country ||= f.country;
+  payload.language ||= f.language;
+  if (!payload.styles?.length) payload.styles = f.styles;
+  const meta = app.sheet?.kind === 'log' && app.logging?.payload === payload && $('.album-sheet .as-meta');
+  if (meta) setHTML(meta, albumMeta(payload));
+}
+
+// Details that arrive after the album was saved go in quietly, filling blanks only.
+const WAITING = Symbol('still waiting');
+const later = (ms) => new Promise((r) => setTimeout(() => r(WAITING), ms));
+function fillLater(facts, albumId) {
+  facts.then((f) => (f && albumId ? rpc('fill_album_facts', { p_album: albumId, p: f }) : null)).catch(() => {});
 }
 
 function newListenSheet() {
@@ -1255,7 +1483,7 @@ function newListenSheet() {
       ${sheetTop('')}
       <div class="as-head">
         ${coverImg(lg.album, 'as-cover', lg.album.cover_url, false)}
-        <div><h2 class="album-title sm">${lg.album.title}</h2><p class="album-artist">${lg.album.artist}</p>${albumMeta(lg.album)}</div>
+        <div><h2 class="album-title sm">${lg.album.title}</h2><p class="album-artist">${lg.album.artist}</p><div class="as-meta">${albumMeta(lg.album)}</div></div>
       </div>
       ${listenEditor(lg)}
     </div>`;
@@ -1313,9 +1541,12 @@ async function saveListen(el) {
     return;
   }
   el.disabled = true;
-  if (lg.isNew && lg.spotify) {
-    const m = await Promise.race([lg.spotify, new Promise((r) => setTimeout(r, 3000))]);
-    if (m?.confident) lg.payload.spotify_id = m.id;
+  let lateFacts = null;
+  if (lg.isNew) {
+    // Give the Spotify link and MusicBrainz's details a few seconds to arrive.
+    const [m, f] = await Promise.all([lg.spotify, lg.facts].map((p) => (p ? Promise.race([p, later(3000)]) : null)));
+    if (m && m !== WAITING && m.confident) lg.payload.spotify_id = m.id;
+    if (f === WAITING) lateFacts = lg.facts;
   }
   let res;
   try {
@@ -1329,6 +1560,7 @@ async function saveListen(el) {
     return toast(e.message, 'error');
   }
   clearDraft(lg.key);
+  if (lateFacts) fillLater(lateFacts, res.album_id);
   app.records = res.records;
   app.logging = null;
   if (lg.inPool || lg.withdraw) load(); // the pool changed: a heard label, or an album taken out
@@ -1497,12 +1729,43 @@ function datalists() {
 function detailFields(a, pitchLabel) {
   return html`
     <label class="field"><span>Genre</span><input name="genre" maxlength="60" list="dl-genres" autocomplete="off" value="${a.genre || ''}"></label>
+    <label class="field"><span>Finer genres <small>up to 3, with commas</small></span>
+      <input name="styles" maxlength="130" autocomplete="off" autocapitalize="none" value="${(a.styles || []).join(', ')}" placeholder="e.g. desert blues, tishoumaren">
+      <small class="facts-status"></small></label>
     <div class="two">
       <label class="field"><span>Country</span><input name="country" maxlength="60" list="dl-countries" autocomplete="off" value="${a.country || ''}" placeholder="e.g. Mali"></label>
       <label class="field"><span>Language</span><input name="language" maxlength="60" list="dl-languages" autocomplete="off" value="${a.language || ''}" placeholder="e.g. French"></label>
     </div>
-    <label class="field"><span>${pitchLabel} <small class="counter">${(a.pitch || '').length}/200</small></span>
-      <input name="pitch" maxlength="200" autocomplete="off" value="${a.pitch || ''}" placeholder="Why this one? One line."></label>`;
+    ${pitchLabel ? html`<label class="field"><span>${pitchLabel} <small class="counter">${(a.pitch || '').length}/200</small></span>
+      <input name="pitch" maxlength="200" autocomplete="off" value="${a.pitch || ''}" placeholder="Why this one? One line."></label>` : ''}`;
+}
+
+// "Desert Blues, tishoumaren" → ['desert blues', 'tishoumaren'].
+function readStyles(value) {
+  const list = [...new Set(String(value || '').split(',').map((x) => x.trim().toLowerCase()).filter(Boolean))];
+  if (list.length > 3) return { error: 'Up to three finer genres, please.' };
+  if (list.some((x) => x.length > 40)) return { error: 'Keep each finer genre to 40 characters or fewer.' };
+  return { styles: list };
+}
+
+const factsSay = (form, text, cls = '') => {
+  const el = $('.facts-status', form);
+  if (el) { el.textContent = text; el.className = `facts-status ${cls}`; }
+};
+// Fill in what MusicBrainz knows about a suggestion, leaving anything already typed alone.
+function showFacts(form, f, appleId) {
+  if (!form?.isConnected || sug.picked?.apple_id !== appleId) return;
+  if (!f) return factsSay(form, 'Couldn’t reach MusicBrainz just now. Type them, or leave them for later.');
+  const el = form.elements;
+  let filled = 0;
+  const put = (input, value) => { if (value && !input.value.trim()) { input.value = value; filled += 1; } };
+  if (f.found) {
+    put(el.country, f.country);
+    put(el.language, f.language);
+    put(el.styles, f.styles.join(', '));
+  }
+  factsSay(form, filled ? '✓ Country, language and finer genres from MusicBrainz. Change anything that’s off.'
+    : f.found ? '' : 'MusicBrainz doesn’t know this one. Type them if you like.', filled ? 'ok' : '');
 }
 
 const SPOTIFY_HINT = 'In Spotify: Share → Copy link to album';
@@ -1582,12 +1845,12 @@ function queueSpotifyLookup(form) {
   }, 900);
 }
 
-function editForm(a) {
+function editForm(a, from = 'album') {
   return html`
-    <form class="edit-form" data-id="${a.id}" novalidate>
+    <form class="edit-form" data-id="${a.id}" data-from="${from}" novalidate>
       ${sheetTop('Edit details')}
       <p class="fine">${a.title} · ${a.artist}</p>
-      ${detailFields(a, 'Pitch')}
+      ${detailFields(a, from === 'record' && a.status !== 'pool' ? '' : 'Pitch')}
       ${spotifyField(a.spotify_url || '')}
       <div class="sp-links">
         ${app.state.spotify ? html`<button type="button" class="link" data-act="sp-find" data-id="${a.id}">Look it up automatically</button>` : ''}
@@ -1595,7 +1858,7 @@ function editForm(a) {
       </div>
       <p class="form-error" role="alert" hidden></p>
       <div class="row-actions">
-        <button type="button" class="btn ghost" data-act="album" data-id="${a.id}">Cancel</button>
+        <button type="button" class="btn ghost" data-act="${from === 'record' ? 'record' : 'album'}" data-id="${a.id}">Cancel</button>
         <button type="submit" class="btn primary">Save</button>
       </div>
       ${datalists()}
@@ -1614,15 +1877,21 @@ async function submitEdit(form) {
   const spRaw = f.spotify.value.trim();
   const spotifyId = spRaw ? parseSpotify(spRaw) : '';
   if (spRaw && !spotifyId) return formError(form, 'That doesn’t look like a Spotify album link. Leave it empty if you can’t find one.');
+  const st = readStyles(f.styles.value);
+  if (st.error) return formError(form, st.error);
+  const p = { genre: f.genre.value.trim(), country: f.country.value.trim(), language: f.language.value.trim(), styles: st.styles, spotify_id: spotifyId };
+  if (f.pitch) p.pitch = f.pitch.value.trim();
   const btn = $('button[type=submit]', form);
   btn.disabled = true;
   try {
-    const next = await app.backend.rpc('update_album', {
-      p_album: form.dataset.id,
-      p: { genre: f.genre.value.trim(), country: f.country.value.trim(), language: f.language.value.trim(), pitch: f.pitch.value.trim(), spotify_id: spotifyId },
-    });
+    const next = await app.backend.rpc('update_album', { p_album: form.dataset.id, p });
     setState(next);
-    openAlbum(form.dataset.id);
+    if (form.dataset.from === 'record') {
+      await loadRecords();
+      await openRecord(form.dataset.id);
+    } else {
+      openAlbum(form.dataset.id);
+    }
     toast('Saved.');
   } catch (e) {
     btn.disabled = false;
@@ -1632,7 +1901,7 @@ async function submitEdit(form) {
 
 // --- Suggesting an album: search Apple's catalog, or enter it by hand ---
 
-const sug = { q: '', results: [], picked: null, timer: 0, ctrl: null, spTimer: 0, spotify: null, tracks: null };
+const sug = { q: '', results: [], picked: null, timer: 0, ctrl: null, spTimer: 0, spotify: null, tracks: null, facts: null };
 
 function openSuggest() {
   Object.assign(sug, { q: '', results: [], picked: null, spotify: null, tracks: null, mode: 'suggest' });
@@ -1748,9 +2017,14 @@ function pickAlbum(a) {
       if (line && sug.picked?.apple_id === appleId) line.textContent = plural(sug.picked.track_count || 0, 'track');
     });
   sheet('suggest', suggestForm, { label: 'Suggest an album' });
-  lookUpSpotify($('.suggest-form'), {
+  const form = $('.suggest-form');
+  lookUpSpotify(form, {
     title: sug.picked.title, artist: sug.picked.artist, year: sug.picked.year, track_count: sug.picked.track_count,
   });
+  factsSay(form, 'Looking up the country, language and finer genres…');
+  sug.facts = albumFacts({ title: sug.picked.title, artist: sug.picked.artist, year: sug.picked.year })
+    .then((f) => { showFacts(form, f, appleId); return f; })
+    .catch(() => null);
 }
 
 function queueSpotifyCheck(form, input) {
@@ -1795,19 +2069,29 @@ async function submitSuggestion(form) {
   const spRaw = f.spotify.value.trim();
   const spotifyId = spRaw ? parseSpotify(spRaw) : null;
   if (spRaw && !spotifyId) return formError(form, 'That doesn’t look like a Spotify album link. Leave it empty if you can’t find one.');
+  if (readStyles(f.styles.value).error) return formError(form, readStyles(f.styles.value).error);
   const btn = $('button[type=submit]', form);
   btn.disabled = true;
   btn.textContent = 'Adding…';
-  if (sug.tracks) await Promise.race([sug.tracks, new Promise((r) => setTimeout(r, 4000))]);
+  const factsWait = sug.facts;
+  const [, facts] = await Promise.all([
+    sug.tracks ? Promise.race([sug.tracks, new Promise((r) => setTimeout(r, 4000))]) : null,
+    factsWait ? Promise.race([factsWait, later(3000)]) : null,
+  ]);
   const album = {
     title, artist, year: year ? Number(year) : null,
     genre: f.genre.value.trim(), country: f.country.value.trim(), language: f.language.value.trim(), pitch: f.pitch.value.trim(),
+    styles: readStyles(f.styles.value).styles || [], facts_checked: !!facts && facts !== WAITING,
     cover_url: p.cover_url || sug.spotify?.cover_url || '',
     spotify_id: spotifyId, apple_id: p.apple_id || null,
     track_count: p.track_count || null, duration_ms: p.duration_ms || null, tracks: p.tracks || [],
   };
   try {
     const next = await app.backend.rpc('suggest_album', { p: album });
+    if (facts === WAITING) {
+      const added = next.pool.find((x) => (album.apple_id && x.apple_id === album.apple_id) || (x.title === title && x.artist === artist));
+      if (added) fillLater(factsWait, added.id);
+    }
     closeSheet();
     setState(next);
     toast(`${title} is in the pool. Nobody knows it was you.`);
@@ -1873,6 +2157,18 @@ function rulesSheet() {
       <p>Every album anyone in the club has listened to: the club’s weekly picks, and everyone’s own listens. Filter by
       <b>Club picks</b>, <b>Mine</b> (everything you’ve heard), <b>Not heard yet</b> (what others have logged that you
       haven’t), and <b>Saved</b> (albums you’re keeping for later). Tap any album to see everyone’s reviews.</p>`],
+    ['Where are the stats?', html`
+      <p>At the top of <b>Records</b>, a strip shows the average and spread of the scores in the list you’re looking at:
+      all of them, the club’s picks, or only yours. Tap it for the full stats: your albums, hours and tracks, your
+      favorites, how varied your listening is (genres, decades, countries, languages), how your taste compares with each
+      member’s, and the club’s best, worst and most divisive picks.</p>
+      <p>Stats follow the same rule as everything else: someone else’s score only counts once you’ve scored that album
+      yourself. So a club week you skipped joins your stats when you add a late review.</p>`],
+    ['Where do country, language and finer genres come from?', html`
+      <p>When you pick an album, the app looks it up on MusicBrainz, a free music encyclopedia written by its users. It
+      fills in the artist’s country, the language of the lyrics, and up to three finer genres (like desert blues or
+      neoperreo), next to Apple’s broader genre. Anything you type wins, and whoever added an album can fix its details
+      from its page.</p>`],
     ['Can I log albums I listen to on my own?', html`
       <p>Yes: in <b>Records</b>, tap <b>Log a listen</b>, find the album, and score and review it just like a club week.
       Everyone can read what you wrote.</p>
@@ -1920,6 +2216,7 @@ function rulesSheet() {
       <li><b>Who suggested an album:</b> everyone, after its reveal.</li>
       <li><b>Your lock:</b> only you. Others see that the week is taken.</li>
       <li><b>Your saved albums:</b> only you.</li>
+      <li><b>Stats:</b> each person sees their own page, built only from the scores they’re allowed to see.</li>
       <li><b>Your Recently deleted listens:</b> only you.</li>
       <li><b>“I’ve heard it” labels:</b> everyone.</li>
       <li><b>Replies and reactions:</b> everyone, with your name on them.</li></ul>`],
@@ -2181,6 +2478,10 @@ function adminSection(s) {
     <h3>Admin</h3>
     <div class="admin-block"><h4>This week’s album</h4>${redraw}</div>
     <div class="admin-block">
+      <h4>Album details</h4>
+      ${factsBlock()}
+    </div>
+    <div class="admin-block">
       <h4>Spotify links</h4>
       ${s.spotify
         ? html`<p class="fine">Connected: new suggestions get their Spotify link automatically.${missingLinks(s).length
@@ -2204,6 +2505,25 @@ function adminSection(s) {
       </ul>
     </div>
     <p class="fine">To remove an album from the pool, open it in Up next.</p>`;
+}
+
+// Albums missing a country, language or finer genres. Fetched when an admin opens Settings.
+function factsBlock() {
+  const list = app.missingFacts;
+  if (!list) return html`<p class="fine">Checking for albums without a country, language or finer genres…</p>`;
+  if (!list.length) return html`<p class="fine">Every album has its country, language and finer genres, or MusicBrainz was asked in the last 30 days.</p>`;
+  return html`<p class="fine">${plural(list.length, 'album')} ${list.length === 1 ? 'is' : 'are'} missing a country, language or
+    finer genres. MusicBrainz can fill in the blanks; nothing anyone typed is changed.</p>
+    <button type="button" class="btn ghost" data-act="facts-backfill">Fill them in from MusicBrainz</button>`;
+}
+async function loadMissingFacts() {
+  if (!me()?.is_admin) return;
+  try {
+    app.missingFacts = await app.backend.rpc('albums_missing_facts');
+  } catch {
+    return;
+  }
+  if (app.sheet?.kind === 'settings' && sheetIsOpen() && !isTyping()) setHTML(sheetBody(), app.sheet.render());
 }
 
 // Albums the admin can give a link to: the pool, this week's and last week's.
@@ -2288,7 +2608,49 @@ async function demoStep(fn, message) {
 const ACTIONS = {
   retry: () => location.reload(),
   tab: (el) => switchTab(el.dataset.tab),
-  settings: () => { sheet('settings', settingsSheet, { live: true, label: 'Settings' }); loadTrash(); },
+  settings: () => { sheet('settings', settingsSheet, { live: true, label: 'Settings' }); loadTrash(); loadMissingFacts(); },
+  stats: (el) => openStats(el.dataset.scope || 'all'),
+  'stats-scope': (el) => {
+    if (app.statsScope === el.dataset.v) return;
+    app.statsScope = el.dataset.v;
+    if (app.sheet?.kind === 'stats') setHTML(sheetBody(), statsSheet());
+    loadStats();
+  },
+  'edit-record': () => { if (app.detail) sheet('edit', () => editForm(app.detail, 'record'), { label: 'Edit details' }); },
+  'facts-backfill': async (el) => {
+    const list = app.missingFacts || [];
+    if (!list.length) return;
+    el.disabled = true;
+    let filled = 0;
+    let busy = 0;
+    let busyInARow = 0;
+    for (const [i, a] of list.entries()) {
+      el.textContent = `Looking up ${i + 1} of ${list.length}…`;
+      const f = await albumFacts(a).catch(() => null);
+      if (!f) {
+        busy += 1;
+        busyInARow += 1;
+        if (busyInARow >= 3) break; // MusicBrainz is overloaded: stop for now
+        continue;
+      }
+      busyInARow = 0;
+      try {
+        await app.backend.rpc('fill_album_facts', { p_album: a.id, p: f });
+        if (f.found && (f.country || f.language || f.styles.length)) filled += 1;
+      } catch (e) {
+        toast(e.message, 'error');
+        break;
+      }
+    }
+    el.disabled = false;
+    el.textContent = 'Fill them in from MusicBrainz';
+    app.missingFacts = null;
+    await load();
+    loadRecords();
+    loadMissingFacts();
+    toast(`${filled ? `Added details to ${plural(filled, 'album')}.` : 'MusicBrainz had nothing new to add.'}${busyInARow >= 3
+      ? ' MusicBrainz is busy, so the rest can wait: try again later.' : busy ? ` ${plural(busy, 'album')} couldn’t be looked up; try again later.` : ''}`);
+  },
   rules: () => sheet('rules', rulesSheet, { label: 'How the club works' }),
   'push-on': (el) => turnOnPush(el),
   'push-off': (el) => turnOffPush(el),
@@ -2524,7 +2886,7 @@ const ACTIONS = {
   },
   'sp-find': (el) => {
     const form = el.closest('form');
-    const a = [...app.state.pool, app.state.current?.album, app.state.previous?.album].find((x) => x?.id === el.dataset.id);
+    const a = [...app.state.pool, app.state.current?.album, app.state.previous?.album, app.detail].find((x) => x?.id === el.dataset.id);
     if (form && a) lookUpSpotify(form, a, { force: true });
   },
   'sp-backfill': async (el) => {
@@ -2557,6 +2919,7 @@ const ACTIONS = {
     sug.picked = { manual: true, title: '', artist: '', year: null, genre: '', cover_url: '' };
     sug.spotify = null;
     sug.tracks = null;
+    sug.facts = null;
     sheet('suggest', suggestForm, { label: 'Add an album by hand' });
   },
   'suggest-back': () => {

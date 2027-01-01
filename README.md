@@ -5,7 +5,8 @@ Our album club. Every week the club listens to one album, front to back. During 
 until everyone's in, and then they're revealed together.
 
 Outside the weekly album, members log whatever else they listen to in **Records**, the club's shared listening
-diary. Everyone can read those reviews; the scores show once you've logged the album yourself.
+diary. Everyone can read those reviews; the scores show once you've logged the album yourself. A strip at the top of
+Records opens each member's **stats**: albums and hours, favorites, variety, taste matches and the club's best picks.
 
 The app lives at `https://<github-username>.github.io/for-the-record/` once it's set up ([SETUP.md](SETUP.md)).
 It installs to the home screen on iPhone and Android.
@@ -57,6 +58,14 @@ A timer in the database (`pg_cron`) runs `tick()` every 5 minutes to reveal and 
 wake the sender, and clear listens deleted more than 30 days ago. The app also runs `tick()`
 whenever someone opens it, so weeks still change if the timer is ever off.
 
+Stats come from `get_stats`, which follows the same rule as Records: your own scores always count, and someone
+else's only once you've scored that album yourself (and never while it's sealed in the pool or this week). Records
+sends each album's visible scores too, so the strip at its top adds up whatever list is showing.
+
+When someone picks an album to suggest or log, the phone looks it up on MusicBrainz (the free, user-written music
+database) for the artist's country, the album's language and up to three finer genres (`styles`). Anything typed
+wins, and `fill_album_facts` only fills blanks; the admin can fill in older albums from Settings.
+
 Deleting a listen moves it, with its replies and reactions, to `deleted_listens` for 30 days (Recently deleted, in
 Settings), so `restore_listen` can bring it back exactly as it was.
 
@@ -77,7 +86,7 @@ npm run serve
 Then open http://localhost:5180/app/. While `app/js/config.js` is empty, the app runs as a demo: the real database
 rules run inside the browser with five made-up members, and the **Demo** button lets you switch members, move the
 clock forward, and have the others submit reviews. (Notifications only pretend in the demo.) `npm test`, in the
-`tools` folder, runs the database, Spotify-matching and notification tests. Once `config.js` is filled in, add `?demo` to the address
+`tools` folder, runs the database, stats, Spotify and MusicBrainz matching, and notification tests. Once `config.js` is filled in, add `?demo` to the address
 (http://localhost:5180/app/?demo) to get the demo back on this computer.
 
 Tests: `npm test` (in `tools`) checks the database rules and how albums are matched to Spotify.
