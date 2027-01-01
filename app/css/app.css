@@ -375,6 +375,48 @@ b { font-weight: 600; }
   background: rgba(255, 255, 255, 0.08); color: var(--muted);
   font-size: 10.5px; font-weight: 700; letter-spacing: 0.08em; text-transform: uppercase;
 }
+/* Replies and reactions under a review */
+.thread { margin-top: 12px; }
+.reacts { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.react {
+  display: inline-flex; align-items: center; gap: 5px;
+  min-height: 34px; padding: 0 10px;
+  border: 1px solid var(--line-strong); border-radius: 999px;
+  background: transparent; color: var(--text); font-size: 16px; line-height: 1;
+  -webkit-touch-callout: none; -webkit-user-select: none; user-select: none;
+  transition: transform 0.12s ease, background-color 0.2s ease, border-color 0.2s ease;
+}
+.react:active { transform: scale(0.94); }
+.react .n { color: var(--muted); font-size: 13px; font-weight: 600; font-variant-numeric: tabular-nums; }
+.react.on { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 18%, transparent); }
+.react.on .n { color: var(--accent); }
+.react.add { padding: 0 9px; color: var(--muted); }
+.react.add .i { width: 19px; height: 19px; }
+.react.add[aria-expanded="true"] { border-color: var(--accent); color: var(--accent); }
+.reply-btn {
+  display: inline-flex; align-items: center; gap: 6px; margin-left: auto;
+  min-height: 34px; padding: 0 2px; border: 0; background: none;
+  color: var(--muted); font-size: 13.5px; font-weight: 600;
+}
+.reply-btn .i { width: 16px; height: 16px; }
+.emoji-pick { display: grid; gap: 10px; margin-top: 10px; }
+.emoji-pick .emoji-input { min-height: 44px; font-size: 18px; }
+.emoji-used { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.emoji-used > span { margin-right: 2px; color: var(--faint); font-size: 12.5px; }
+.replies {
+  display: grid; gap: 12px; margin: 14px 0 0; padding: 0 0 0 12px;
+  border-left: 2px solid var(--line); list-style: none;
+}
+.reply { display: grid; grid-template-columns: auto 1fr; gap: 10px; align-items: start; }
+.avatar.xs { width: 24px; height: 24px; border: 0; background: rgba(255, 255, 255, 0.08); font-size: 11px; }
+.reply-head { display: flex; align-items: baseline; gap: 8px; font-size: 14px; }
+.reply-head .when { color: var(--faint); font-size: 12.5px; font-weight: 500; }
+.reply-head .link { margin-left: auto; }
+.reply-body { margin-top: 2px; font-size: 14.5px; line-height: 1.5; white-space: pre-wrap; overflow-wrap: anywhere; }
+.reply-form { margin-top: 12px; }
+.reply-form textarea { min-height: 70px; }
+.reply-actions { display: flex; align-items: center; justify-content: flex-end; gap: 16px; margin-top: 8px; }
+.link.quiet { color: var(--muted); font-size: 13px; font-weight: 500; }
 .next-up { margin: 18px 0; color: var(--muted); font-size: 14px; text-align: center; }
 
 .last-week { margin: 30px 0 0; }

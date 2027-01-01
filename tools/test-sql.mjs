@@ -582,6 +582,91 @@ await step('turning notifications off, and the tables stay locked', async () => 
   } finally { await db.exec('reset role;'); }
 });
 
+// --- Replies and reactions ---------------------------------------------------------------------
+const about = (week, albumId, author) => ({ p_week: week, p_album: albumId, p_author: author });
+const albumOf = async (title) => (await sql('select id from albums where title = $1', [title]))[0].id;
+const weekAs = async (user, id) => {
+  await db.exec("set request.jwt.claim.sub = '" + user + "'");
+  return (await sql('select public.week_json($1) as w', [id]))[0].w;
+};
+
+await step('replies and reactions wait for the reveal', async () => {
+  const cur = (await call(U.ben, 'get_state')).current;
+  assert.equal(cur.revealed_at, null);
+  assert.ok(cur.progress.find((p) => p.user_id === U.ana).submitted, 'Ana is in');
+  await fails(U.ben, 'add_reply', { ...about(cur.id, null, U.ana), p_body: 'Sneak peek?' }, /still sealed/);
+  await fails(U.ben, 'toggle_reaction', { ...about(cur.id, null, U.ana), p_emoji: '🔥' }, /still sealed/);
+  await fails(U.ben, 'add_reply', { ...about(cur.id, null, U.eve), p_body: 'Hello?' }, /isn't there/);
+  await fails(U.eve, 'add_reply', { ...about(12, null, U.ana), p_body: 'Let me in' }, /not in the club/);
+  await fails(null, 'toggle_reaction', { ...about(12, null, U.ana), p_emoji: '🔥' }, /sign in/);
+});
+await step('after the reveal: reply, and react with any emoji; the same one again takes it back', async () => {
+  const ana12 = about(12, null, U.ana);
+  let t = await call(U.ben, 'add_reply', { ...ana12, p_body: '  Agreed, track two!\n' });
+  assert.equal(t.open, true);
+  assert.deepEqual(t.replies.map((r) => [r.name, r.body]), [['Ben', 'Agreed, track two!']]);
+  await call(U.cleo, 'toggle_reaction', { ...ana12, p_emoji: '🔥' });
+  await call(U.ben, 'toggle_reaction', { ...ana12, p_emoji: '🔥' });
+  t = await call(U.ben, 'toggle_reaction', { ...ana12, p_emoji: '🫶🏽' });
+  assert.deepEqual(t.reactions.map((x) => [x.emoji, x.count, x.mine]), [['🔥', 2, true], ['🫶🏽', 1, true]]);
+  assert.deepEqual(t.reactions[0].who.map((w) => w.name), ['Cleo', 'Ben']);
+  t = await call(U.ben, 'toggle_reaction', { ...ana12, p_emoji: '🔥' });
+  assert.deepEqual(t.reactions.map((x) => [x.emoji, x.count, x.mine]), [['🔥', 1, false], ['🫶🏽', 1, true]]);
+  for (const bad of ['', 'lol', '🔥 🔥', '🔥\n', '🔥'.repeat(17)]) {
+    await fails(U.ben, 'toggle_reaction', { ...ana12, p_emoji: bad }, /one emoji/);
+  }
+  await fails(U.ben, 'add_reply', { ...ana12, p_body: ' \n ' }, /Write something/);
+  await fails(U.ben, 'add_reply', { ...ana12, p_body: 'x'.repeat(1001) }, /1,000/);
+  await fails(U.ben, 'add_reply', { p_week: 12, p_album: await albumOf('Pool Gem'), p_author: U.ana, p_body: 'Both?' }, /isn't there/);
+});
+await step('everyone sees the conversation, even before the scores unlock for them', async () => {
+  const w = await weekAs(U.dev, 12);
+  assert.equal(w.unlocked, false);
+  const ana = w.reviews.find((r) => r.user_id === U.ana);
+  assert.equal(ana.score, null);
+  assert.equal(ana.thread.replies[0].body, 'Agreed, track two!');
+  assert.deepEqual(ana.thread.reactions.map((x) => [x.emoji, x.mine]), [['🔥', false], ['🫶🏽', false]]);
+  const d = await call(U.dev, 'get_album_detail', { p_album: w.album.id });
+  assert.equal(d.entries.find((e) => e.user_id === U.ana).thread.replies.length, 1);
+  const own = await call(U.ana, 'get_album_detail', { p_album: w.album.id });
+  assert.equal(own.week.my_review.thread.open, true);
+  assert.equal(own.week.my_review.thread.replies[0].name, 'Ben', 'you see the replies to your own review');
+});
+await step('you can delete your own replies, and only yours', async () => {
+  const reply = (await weekAs(U.ben, 12)).reviews.find((r) => r.user_id === U.ana).thread.replies[0];
+  await fails(U.ana, 'delete_reply', { p_id: reply.id }, /only delete your own/);
+  const t = await call(U.ben, 'delete_reply', { p_id: reply.id });
+  assert.deepEqual(t.replies, []);
+  await fails(U.ben, 'delete_reply', { p_id: reply.id }, /already gone/);
+});
+await step('listens: open ones take replies and reactions, pool ones stay sealed, and they go with the listen', async () => {
+  await suggest('cleo', album('Still Sealed', 'Artist Q', 'Drone'));
+  const sealed = await idOf('Still Sealed');
+  await call(U.ana, 'log_listen', { p_album: sealed, p: null, ...listen(7) });
+  await fails(U.ben, 'toggle_reaction', { ...about(null, sealed, U.ana), p_emoji: '👀' }, /still sealed/);
+  await fails(U.ana, 'add_reply', { ...about(null, sealed, U.ana), p_body: 'Note to self' }, /still sealed/);
+  const gem = await albumOf('Pool Gem'); // out of the pool, so Ana's and Cleo's listens are open
+  await call(U.dev, 'add_reply', { ...about(null, gem, U.ana), p_body: 'Adding this to my list' });
+  await call(U.ana, 'toggle_reaction', { ...about(null, gem, U.ana), p_emoji: '🙏' });
+  const d = await call(U.dev, 'get_album_detail', { p_album: gem });
+  const anas = d.entries.find((e) => e.user_id === U.ana).thread;
+  assert.deepEqual([anas.replies[0].body, anas.reactions[0].emoji], ['Adding this to my list', '🙏']);
+  const own = (await call(U.ana, 'get_album_detail', { p_album: gem })).my_listen.thread;
+  assert.deepEqual([own.open, own.replies.length, own.reactions[0].mine], [true, 1, true]);
+  await call(U.ana, 'delete_listen', { p_album: gem });
+  const [left] = await sql('select (select count(*) from replies where album_id = $1)::int as r, (select count(*) from reactions where album_id = $1)::int as x', [gem]);
+  assert.deepEqual(left, { r: 0, x: 0 });
+});
+await step('the reply and reaction tables are locked away', async () => {
+  await db.exec("set request.jwt.claim.sub = '" + U.ana + "'; set role authenticated;");
+  try {
+    await assert.rejects(db.query('select * from public.replies'), /permission denied/);
+    await assert.rejects(db.query('select * from public.reactions'), /permission denied/);
+    await assert.rejects(db.query('select public.thread_json(12, null, null)'), /permission denied/);
+    await assert.rejects(db.query('select public.check_thread(12, null, null)'), /permission denied/);
+  } finally { await db.exec('reset role;'); }
+});
+
 const failed = results.filter((ok) => !ok).length;
 console.log(`\n${results.length - failed} passed, ${failed} failed\n`);
 process.exit(failed ? 1 : 0);

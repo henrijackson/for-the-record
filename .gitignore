@@ -7,3 +7,6 @@ Thumbs.db
 
 # Private keys (the notification sender's VAPID key). Never commit these.
 .secrets/
+
+# The Supabase tool's local cache (which project is linked, its own version check).
+.temp/

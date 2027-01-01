@@ -31,6 +31,9 @@ const app = {
   logging: null,       // the listen or late review being written on an album page
   weekCache: new Map(), // older weeks opened from Records, for late reviews
   push: '',            // this phone's notifications: 'on', 'off', 'denied', ... (see push.js)
+  picking: null,       // the review whose emoji picker is open (its thread key)
+  replying: null,      // the review you're writing a reply to (its thread key)
+  replyDrafts: new Map(), // thread key → a reply not sent yet
 };
 const isDemo = () => app.backend?.mode === 'demo';
 const me = () => app.state.me;
@@ -56,6 +59,8 @@ const I = {
   back: svg('<path d="M15 6l-6 6 6 6"/>'),
   ext: svg('<path d="M14 5h5v5M19 5l-8 8M18 14v4a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h4"/>'),
   bell: svg('<path d="M6 16.5V11a6 6 0 0 1 12 0v5.5l1.5 2h-15z"/><path d="M10 21a2.2 2.2 0 0 0 4 0"/>'),
+  smilePlus: svg('<path d="M20.9 12.9A9 9 0 1 1 11.1 3.1"/><path d="M8.5 14.5a4.5 4.5 0 0 0 7 0"/><circle cx="9" cy="10" r="1.1" fill="currentColor" stroke="none"/><circle cx="15" cy="10" r="1.1" fill="currentColor" stroke="none"/><path d="M18.5 2.5v6M15.5 5.5h6"/>'),
+  reply: svg('<path d="M20 11.5a8 8 0 0 1-11.7 7.1L4 20l1.2-4A8 8 0 1 1 20 11.5z"/>'),
 };
 
 // ---------------------------------------------------------------------------
@@ -478,6 +483,7 @@ function reviewItem(r, { tag = '', when = '' } = {}) {
       ${r.favorite_track ? html`<p class="review-fav">${I.note}<span>${r.favorite_track}</span></p>` : ''}
       ${r.body ? html`<p class="review-body">${r.body}</p>` : ''}
       ${r.would_relisten != null ? html`<p class="review-again">${r.would_relisten ? 'Would listen again' : 'Wouldn’t listen again'}</p>` : ''}
+      ${threadBlock(r.thread, r.user_id === me().user_id ? '' : r.name)}
     </article>`;
 }
 
@@ -497,6 +503,218 @@ function lastWeek(w, fresh) {
       ${open ? revealCard(w) : ''}
       ${!w.my_review?.submitted_at ? html`<button type="button" class="btn ghost block" data-act="late-review" data-week="${w.id}">Add a late review</button>` : ''}
     </section>`;
+}
+
+// --- Replies and reactions ---
+// Under every review you can read: emoji reactions (any emoji; the same one again takes yours back)
+// and replies. A "thread" is one review's replies and reactions, named by its week (a club review)
+// or album (a listen) plus its author. Each change sends back the whole thread, which replaces every
+// copy of it on screen: the same review can be on This week and on its album page at once.
+
+const threadKey = (t) => `${t.week ?? ''}|${t.album ?? ''}|${t.author}`;
+const boxKey = (box) => `${box.dataset.week}|${box.dataset.album}|${box.dataset.author}`;
+const threadArgs = (t) => ({ p_week: t.week, p_album: t.album, p_author: t.author });
+const reactedBy = (x) => cap(joinNames(x.who.map((w) => (w.user_id === me().user_id ? 'you' : w.name))));
+
+function threadBlock(t, name) {
+  if (!t?.open) return '';
+  const key = threadKey(t);
+  const picking = app.picking === key;
+  return html`
+    <div class="thread" data-week="${t.week ?? ''}" data-album="${t.album ?? ''}" data-author="${t.author}">
+      <div class="reacts">
+        ${t.reactions.map((x) => html`<button type="button" class="react ${x.mine ? 'on' : ''}" data-act="react" data-emoji="${x.emoji}"
+          aria-pressed="${String(x.mine)}" title="${reactedBy(x)}" aria-label="${x.emoji} from ${reactedBy(x)}"><span>${x.emoji}</span><span class="n">${x.count}</span></button>`)}
+        <button type="button" class="react add" data-act="react-pick" aria-expanded="${String(picking)}" aria-label="React with an emoji">${I.smilePlus}</button>
+        <button type="button" class="reply-btn" data-act="reply-open">${I.reply}Reply</button>
+      </div>
+      ${picking ? emojiPicker() : ''}
+      ${t.replies.length ? html`<ul class="replies">${t.replies.map(replyItem)}</ul>` : ''}
+      ${app.replying === key ? replyForm(key, name) : ''}
+    </div>`;
+}
+
+function emojiPicker() {
+  const used = clubEmoji().slice(0, 8);
+  return html`
+    <div class="emoji-pick">
+      <input class="emoji-input" type="text" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false"
+        enterkeyhint="done" placeholder="Pick any emoji" aria-label="Pick any emoji from your keyboard">
+      ${used.length ? html`<div class="emoji-used"><span>Used lately</span>${used.map((e) => html`
+        <button type="button" class="react quick" data-act="react-add" data-emoji="${e}" aria-label="React with ${e}">${e}</button>`)}</div>` : ''}
+    </div>`;
+}
+
+function replyItem(r) {
+  const mine = r.user_id === me().user_id;
+  return html`
+    <li class="reply">
+      <span class="avatar xs" aria-hidden="true">${initials(r.name)}</span>
+      <div>
+        <p class="reply-head"><b>${mine ? 'You' : r.name}</b><span class="when">${ago(r.at)}</span>
+          ${mine ? html`<button type="button" class="link quiet" data-act="reply-delete" data-id="${r.id}">Delete</button>` : ''}</p>
+        <p class="reply-body">${r.body}</p>
+      </div>
+    </li>`;
+}
+
+function replyForm(key, name) {
+  const label = name ? `Reply to ${name}` : 'Reply';
+  return html`
+    <form class="reply-form">
+      <textarea name="reply" rows="2" maxlength="1000" placeholder="${label}…" aria-label="${label}">${app.replyDrafts.get(key) || ''}</textarea>
+      <div class="reply-actions">
+        <button type="button" class="link quiet" data-act="reply-cancel">Cancel</button>
+        <button type="submit" class="btn primary sm">Send</button>
+      </div>
+    </form>`;
+}
+
+function ago(iso) {
+  const min = Math.floor((now() - Date.parse(iso)) / 60000);
+  if (min < 1) return 'just now';
+  if (min < 60) return `${min} min ago`;
+  if (min < 24 * 60) return `${Math.floor(min / 60)} hr ago`;
+  return fmt.short(iso);
+}
+
+// Every review on screen that has a thread: this week, last week, older weeks, and the open album page.
+function threadHolders() {
+  const out = [];
+  const add = (x) => { if (x?.thread) out.push(x); };
+  for (const w of [app.state?.current, app.state?.previous, ...app.weekCache.values()]) {
+    for (const r of [...(w?.reviews || []), ...(w?.heard_before || [])]) add(r);
+  }
+  const d = app.detail;
+  if (d) { for (const e of d.entries || []) add(e); add(d.my_listen); add(d.week?.my_review); }
+  return out;
+}
+function threadOf(el) {
+  const box = el.closest('.thread');
+  if (!box) return null;
+  const key = boxKey(box);
+  return threadHolders().map((h) => h.thread).find((t) => threadKey(t) === key) || null;
+}
+// The emoji used most on screen, offered first in the picker.
+function clubEmoji() {
+  const counts = new Map();
+  for (const h of threadHolders()) for (const x of h.thread.reactions) counts.set(x.emoji, (counts.get(x.emoji) || 0) + x.count);
+  return [...counts].sort((a, b) => b[1] - a[1]).map(([e]) => e);
+}
+
+function patchThread(t) {
+  const key = threadKey(t);
+  for (const h of threadHolders()) if (threadKey(h.thread) === key) h.thread = t;
+  if (app.state) app.sig = JSON.stringify({ ...app.state, now: 0 });
+  redrawThreads();
+}
+function redrawThreads() {
+  if (!app.state?.joined) return;
+  render();
+  refreshRecordSheet();
+}
+function focusThread(key, sel, inSheet) {
+  const root = inSheet && sheetIsOpen() ? sheetBody() : $('#main');
+  const box = $$('.thread', root).find((b) => boxKey(b) === key);
+  const field = box && $(sel, box);
+  if (!field) return;
+  field.focus({ preventScroll: true });
+  field.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+}
+
+// Changes to one thread go to the server one at a time, in the order they were made.
+const threadQueue = new Map();
+function sendThread(t, call, { before } = {}) {
+  const key = threadKey(t);
+  const run = (threadQueue.get(key) || Promise.resolve()).then(async () => {
+    try {
+      const next = await call();
+      before?.();
+      patchThread(next);
+      return true;
+    } catch (e) {
+      toast(e.message, 'error');
+      return false;
+    }
+  });
+  threadQueue.set(key, run);
+  return run;
+}
+
+// Your reaction shows straight away; the server's answer then replaces it.
+function reacted(t, emoji) {
+  const mine = me();
+  const reactions = t.reactions.map((x) => ({ ...x, who: [...x.who] }));
+  const x = reactions.find((r) => r.emoji === emoji);
+  if (x?.mine) Object.assign(x, { count: x.count - 1, mine: false, who: x.who.filter((w) => w.user_id !== mine.user_id) });
+  else if (x) Object.assign(x, { count: x.count + 1, mine: true, who: [...x.who, { user_id: mine.user_id, name: mine.name }] });
+  else reactions.push({ emoji, count: 1, mine: true, who: [{ user_id: mine.user_id, name: mine.name }] });
+  return { ...t, reactions: reactions.filter((r) => r.count > 0) };
+}
+async function toggleReaction(t, emoji, { addOnly = false } = {}) {
+  app.picking = null;
+  if (addOnly && t.reactions.some((x) => x.emoji === emoji && x.mine)) return redrawThreads();
+  patchThread(reacted(t, emoji));
+  const ok = await sendThread(t, () => app.backend.rpc('toggle_reaction', { ...threadArgs(t), p_emoji: emoji }));
+  if (!ok) reloadThreads();
+}
+async function reloadThreads() {
+  await load();
+  const d = app.detail;
+  if (!d || app.sheet?.kind !== 'record' || !sheetIsOpen()) return;
+  try {
+    app.detail = await app.backend.rpc('get_album_detail', { p_album: d.id });
+    refreshRecordSheet();
+  } catch { /* the album page catches up the next time it opens */ }
+}
+
+// The emoji picker is a text box: the phone's emoji keyboard is the picker. The first emoji typed wins.
+const EMOJI = /\p{Extended_Pictographic}|\p{Regional_Indicator}|\u20e3/u;
+function firstEmoji(text) {
+  const parts = typeof Intl.Segmenter === 'function'
+    ? Array.from(new Intl.Segmenter(undefined, { granularity: 'grapheme' }).segment(text), (s) => s.segment)
+    : Array.from(text);
+  return parts.find((g) => EMOJI.test(g) && [...g].length <= 16) || null;
+}
+function pickedEmoji(input) {
+  const emoji = firstEmoji(input.value);
+  if (!emoji) return;
+  const t = threadOf(input);
+  input.value = '';
+  input.blur();
+  if (t) toggleReaction(t, emoji, { addOnly: true });
+}
+
+async function sendReply(form) {
+  const t = threadOf(form);
+  if (!t) return;
+  const body = form.elements.reply.value.trim();
+  if (!body) return toast('Write something first.', 'error');
+  const btn = $('button[type=submit]', form);
+  btn.disabled = true;
+  const key = threadKey(t);
+  const ok = await sendThread(t, () => app.backend.rpc('add_reply', { ...threadArgs(t), p_body: body }), {
+    before: () => {
+      app.replyDrafts.delete(key);
+      if (app.replying === key) app.replying = null;
+      if (form.contains(document.activeElement)) document.activeElement.blur();
+    },
+  });
+  if (!ok) btn.disabled = false;
+}
+
+// Press and hold a reaction to see who used it. (A tap adds or takes back yours.)
+const hold = { timer: 0, shown: false };
+function bindHold() {
+  document.addEventListener('pointerdown', (e) => {
+    clearTimeout(hold.timer);
+    hold.shown = false;
+    const chip = e.target.closest?.('.react[data-act=react]');
+    if (!chip) return;
+    hold.timer = setTimeout(() => { hold.shown = true; toast(`${chip.dataset.emoji} ${chip.title}`); }, 450);
+  });
+  for (const type of ['pointerup', 'pointercancel']) document.addEventListener(type, () => clearTimeout(hold.timer));
+  document.addEventListener('contextmenu', (e) => { if (e.target.closest?.('.react')) e.preventDefault(); });
 }
 
 // --- Your review, and your own listens ---
@@ -937,6 +1155,7 @@ function clubPart(d) {
   }
   if (w.my_review?.submitted_at) {
     return html`<div class="as-section"><h3>Your review${w.my_review.is_late ? ' (late)' : ''}</h3>${myEntry(w.my_review)}
+      ${threadBlock(w.my_review.thread, '')}
       ${w.average != null ? html`<p class="fine">Group score <b>${score1(w.average)}</b>.</p>` : ''}</div>`;
   }
   if (app.logging?.key === `w:${w.id}`) return reviewEditor(weekFromDetail(d), { late: true });
@@ -950,6 +1169,7 @@ function listenPart(d) {
   if (d.my_listen) {
     return html`<div class="as-section"><h3>Your listen <span class="when">${fmt.date(d.my_listen.listened_on)}</span></h3>${myEntry(d.my_listen)}
       ${d.status === 'pool' ? html`<p class="locked-note">${I.lock}<span>Only you see this until the club plays it.</span></p>` : ''}
+      ${threadBlock(d.my_listen.thread, '')}
       <div class="row-actions">
         <button type="button" class="btn ghost" data-act="rec-edit">Edit</button>
         <button type="button" class="btn danger-ghost" data-act="rec-delete">Delete</button>
@@ -1670,6 +1890,12 @@ function rulesSheet() {
       <p>All at once, never one by one: as soon as everyone has put a review on the record, or when the week ends,
       whichever comes first. The reveal shows every score and review, the group score, and who suggested the album.
       After that, reviews can’t be changed.</p>`],
+    ['Can we talk about the reviews?', html`
+      <p>Yes. Under any review you can read, tap <b>Reply</b> to answer it, or the smiley to react with any emoji from
+      your keyboard. Tap someone’s reaction to add yours too, and tap it again to take yours back. Press and hold a
+      reaction to see who used it.</p>
+      <p>Club reviews open up for replies at the reveal. Listens in Records open up straight away, except listens of
+      an album waiting in the pool, which open once the club plays it. You can delete your own replies.</p>`],
     ['What if I miss a week?', html`
       <p>No harm done. You can still add a late review: for last week’s album under <b>Last week</b> on
       <b>This week</b>, or for any earlier pick from its page in <b>Records</b>. It’s marked late and counts toward the
@@ -1689,15 +1915,16 @@ function rulesSheet() {
       <li><b>Who suggested an album:</b> everyone, after its reveal.</li>
       <li><b>Your lock:</b> only you. Others see that the week is taken.</li>
       <li><b>Your saved albums:</b> only you.</li>
-      <li><b>“I’ve heard it” labels:</b> everyone.</li></ul>`],
+      <li><b>“I’ve heard it” labels:</b> everyone.</li>
+      <li><b>Replies and reactions:</b> everyone, with your name on them.</li></ul>`],
     ['What notifications will I get?', html`
       <p>Once you turn them on in <b>Settings</b>, three kinds:</p>
       <ul><li><b>New album:</b> when each week’s album is drawn, ${weekly(s.next_week_starts)} for you. It also says when
       last week’s reviews are out.</li>
       <li><b>Everyone’s in:</b> when the whole club has put a review on the record early, so the reviews are out.</li>
       <li><b>Last call:</b> ${lastCallDay(s.next_week_starts)} at 10 AM, only if your review isn’t on the record yet.</li></ul>
-      <p>Nothing arrives between midnight and 8 AM your time: it waits for the morning. Logging a listen in Records
-      doesn’t notify anyone.</p>
+      <p>Nothing arrives between midnight and 8 AM your time: it waits for the morning. Logging a listen, replying and
+      reacting don’t notify anyone.</p>
       <p>On iPhone, notifications need iOS 16.4 or later, and the app has to be on your home screen and opened from
       there.</p>`],
     ['How does the app update?', html`
@@ -2040,6 +2267,44 @@ const ACTIONS = {
   },
   'late-review': (el) => openLateReview(Number(el.dataset.week)),
 
+  // Replies and reactions
+  react: (el) => {
+    if (hold.shown) { hold.shown = false; return; } // that was a press-and-hold to see who
+    const t = threadOf(el);
+    if (t) toggleReaction(t, el.dataset.emoji);
+  },
+  'react-add': (el) => { const t = threadOf(el); if (t) toggleReaction(t, el.dataset.emoji, { addOnly: true }); },
+  // Both check where the tap was before redrawing: the redraw replaces the button that was tapped.
+  'react-pick': (el) => {
+    const t = threadOf(el);
+    if (!t) return;
+    const key = threadKey(t);
+    const inSheet = !!el.closest('#sheet');
+    app.picking = app.picking === key ? null : key;
+    redrawThreads();
+    if (app.picking) focusThread(key, '.emoji-input', inSheet);
+  },
+  'reply-open': (el) => {
+    const t = threadOf(el);
+    if (!t) return;
+    const inSheet = !!el.closest('#sheet');
+    app.replying = threadKey(t);
+    app.picking = null;
+    redrawThreads();
+    focusThread(app.replying, '.reply-form textarea', inSheet);
+  },
+  'reply-cancel': () => {
+    app.replyDrafts.delete(app.replying);
+    app.replying = null;
+    redrawThreads();
+  },
+  'reply-delete': async (el) => {
+    const t = threadOf(el);
+    if (!t) return;
+    const ok = await confirmDialog({ title: 'Delete your reply?', body: 'It’s gone for everyone.', ok: 'Delete', danger: true });
+    if (ok) sendThread(t, () => app.backend.rpc('delete_reply', { p_id: Number(el.dataset.id) }));
+  },
+
   'score-step': (el) => {
     const ed = el.closest('.editor');
     const key = ed.dataset.key;
@@ -2084,7 +2349,9 @@ const ACTIONS = {
   'rec-delete': async (el) => {
     const d = app.detail;
     if (!d) return;
-    const ok = await confirmDialog({ title: 'Delete your listen?', body: `Your score and review of ${d.title} will be gone.`, ok: 'Delete', danger: true });
+    const talk = d.my_listen?.thread;
+    const gone = talk?.replies.length || talk?.reactions.length ? ', along with the replies and reactions on it' : '';
+    const ok = await confirmDialog({ title: 'Delete your listen?', body: `Your score and review of ${d.title} will be gone${gone}.`, ok: 'Delete', danger: true });
     if (!ok) return;
     el.disabled = true;
     try {
@@ -2285,6 +2552,12 @@ function bindEvents() {
   });
   document.addEventListener('input', (e) => {
     const t = e.target;
+    if (t.classList.contains('emoji-input')) return pickedEmoji(t);
+    if (t.name === 'reply' && t.closest('.reply-form')) {
+      const box = t.closest('.thread');
+      if (box) app.replyDrafts.set(boxKey(box), t.value);
+      return grow(t);
+    }
     const ed = t.closest('.editor');
     if (ed) return editorInput(ed, t);
     if (t.name === 'q' && t.closest('.suggest')) return queueSearch(t.value);
@@ -2314,6 +2587,7 @@ function bindEvents() {
     const form = e.target;
     if (form.classList.contains('suggest-form')) { e.preventDefault(); submitSuggestion(form); }
     else if (form.classList.contains('edit-form')) { e.preventDefault(); submitEdit(form); }
+    else if (form.classList.contains('reply-form')) { e.preventDefault(); sendReply(form); }
     else if (form.classList.contains('name-form')) {
       e.preventDefault();
       const name = form.elements.name.value.trim();
@@ -2323,6 +2597,13 @@ function bindEvents() {
       }).then((next) => { if (next) toast('Name saved.'); });
     }
   });
+  // Return in the emoji box: there's nothing to send, so say how to pick one.
+  document.addEventListener('keydown', (e) => {
+    if (e.key !== 'Enter' || !e.target.classList?.contains('emoji-input')) return;
+    e.preventDefault();
+    if (!firstEmoji(e.target.value)) toast('Switch your keyboard to emoji, then tap one.');
+  });
+  bindHold();
   // Keep the tracklist open or closed across refreshes.
   document.addEventListener('toggle', (e) => {
     if (e.target.matches?.('details.tracks')) app.tracksOpen = e.target.open;

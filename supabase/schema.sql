@@ -128,6 +128,39 @@ create table if not exists public.saved (
   primary key (album_id, user_id)
 );
 
+-- Replies under a review. A club review is named by its week and author, a listen by its album
+-- and author: exactly one of week_id and album_id is set. Replies go when the review does.
+create table if not exists public.replies (
+  id bigint generated always as identity primary key,
+  week_id int,
+  album_id uuid,
+  author uuid not null,
+  user_id uuid not null references auth.users(id) on delete cascade,
+  body text not null check (char_length(body) between 1 and 1000),
+  created_at timestamptz not null default now(),
+  check ((week_id is null) <> (album_id is null)),
+  foreign key (week_id, author) references public.reviews (week_id, user_id) on delete cascade,
+  foreign key (album_id, author) references public.listens (album_id, user_id) on delete cascade
+);
+create index if not exists replies_review_idx on public.replies (week_id, author) where week_id is not null;
+create index if not exists replies_listen_idx on public.replies (album_id, author) where album_id is not null;
+
+-- Emoji reactions, on the same two kinds of review. Each person uses each emoji once per review.
+create table if not exists public.reactions (
+  id bigint generated always as identity primary key,
+  week_id int,
+  album_id uuid,
+  author uuid not null,
+  user_id uuid not null references auth.users(id) on delete cascade,
+  emoji text not null check (char_length(emoji) between 1 and 16),
+  created_at timestamptz not null default now(),
+  check ((week_id is null) <> (album_id is null)),
+  foreign key (week_id, author) references public.reviews (week_id, user_id) on delete cascade,
+  foreign key (album_id, author) references public.listens (album_id, user_id) on delete cascade
+);
+create unique index if not exists reactions_review_once on public.reactions (week_id, author, user_id, emoji) where week_id is not null;
+create unique index if not exists reactions_listen_once on public.reactions (album_id, author, user_id, emoji) where album_id is not null;
+
 -- Phones that turned notifications on (a member can have several).
 create table if not exists public.push_subscriptions (
   endpoint text primary key check (endpoint ~ '^https://'),
@@ -223,6 +256,52 @@ language sql stable set search_path = public, pg_temp as $$
     'is_late', r.is_late, 'updated_at', r.updated_at)
 $$;
 
+-- Whether a review is out in the open, so the club can reply and react: 'open', 'sealed' (not
+-- revealed yet) or 'missing'. Pass a week for a club review, or an album for a listen.
+-- A club review opens at the reveal; a listen of an album waiting in the pool (or of this
+-- week's album, before the reveal) stays sealed until the club has played it.
+create or replace function public.thread_state(p_week int, p_album uuid, p_author uuid) returns text
+language sql stable security definer set search_path = public, pg_temp as $$
+  select case
+    when p_author is null or (p_week is null) = (p_album is null) then 'missing'
+    when p_week is not null then coalesce((
+        select case when w.revealed_at is not null then 'open' else 'sealed' end
+          from reviews r join weeks w on w.id = r.week_id
+         where r.week_id = p_week and r.user_id = p_author and r.submitted_at is not null), 'missing')
+    else coalesce((
+        select case when (w.id is null and a.in_pool) or (w.id is not null and w.revealed_at is null)
+                    then 'sealed' else 'open' end
+          from listens l join albums a on a.id = l.album_id left join weeks w on w.album_id = a.id
+         where l.album_id = p_album and l.user_id = p_author), 'missing')
+  end
+$$;
+
+-- The replies and reactions on one review, as the caller sees them.
+create or replace function public.thread_json(p_week int, p_album uuid, p_author uuid) returns jsonb
+language sql stable security definer set search_path = public, pg_temp as $$
+  select jsonb_build_object(
+    'week', p_week, 'album', p_album, 'author', p_author,
+    'open', thread_state(p_week, p_album, p_author) = 'open',
+    'replies', coalesce((
+        select jsonb_agg(jsonb_build_object('id', x.id, 'user_id', x.user_id, 'name', m.display_name,
+                                            'body', x.body, 'at', x.created_at) order by x.created_at, x.id)
+          from replies x join members m on m.user_id = x.user_id
+         where x.author = p_author and x.week_id is not distinct from p_week
+           and x.album_id is not distinct from p_album), '[]'::jsonb),
+    -- One entry per emoji, in the order they were first used, with who used it.
+    'reactions', coalesce((
+        select jsonb_agg(jsonb_build_object('emoji', g.emoji, 'count', g.n, 'mine', g.mine, 'who', g.who)
+                         order by g.first_at, g.emoji)
+          from (select x.emoji, count(*)::int as n, min(x.created_at) as first_at,
+                       coalesce(bool_or(x.user_id = auth.uid()), false) as mine,
+                       jsonb_agg(jsonb_build_object('user_id', x.user_id, 'name', m.display_name)
+                                 order by x.created_at) as who
+                  from reactions x join members m on m.user_id = x.user_id
+                 where x.author = p_author and x.week_id is not distinct from p_week
+                   and x.album_id is not distinct from p_album
+                 group by x.emoji) g), '[]'::jsonb))
+$$;
+
 -- Albums waiting to be played. Nobody's name is attached: you only see which ones are yours,
 -- and which week you locked one in for. Other people's locks stay a surprise.
 create or replace function public.pool_json() returns jsonb
@@ -284,7 +363,8 @@ begin
             'score', case when v_unlocked then r.score end,
             'would_relisten', case when v_unlocked then r.would_relisten end,
             'favorite_track', r.favorite_track, 'body', r.body,
-            'submitted_at', r.submitted_at, 'is_late', r.is_late, 'updated_at', r.updated_at)
+            'submitted_at', r.submitted_at, 'is_late', r.is_late, 'updated_at', r.updated_at,
+            'thread', thread_json(v_week.id, null, r.user_id))
             order by case when v_unlocked then r.score end desc nulls last, r.submitted_at), '[]'::jsonb)
            from reviews r join members m on m.user_id = r.user_id
           where r.week_id = v_week.id and r.submitted_at is not null) end,
@@ -297,7 +377,8 @@ begin
             'user_id', l.user_id, 'name', m.display_name,
             'score', case when v_unlocked then l.score end,
             'would_relisten', case when v_unlocked then l.would_relisten end,
-            'favorite_track', l.favorite_track, 'body', l.body, 'listened_on', l.listened_on)
+            'favorite_track', l.favorite_track, 'body', l.body, 'listened_on', l.listened_on,
+            'thread', thread_json(null, v_week.album_id, l.user_id))
             order by l.created_at), '[]'::jsonb)
            from listens l join members m on m.user_id = l.user_id
           where l.album_id = v_week.album_id) end
@@ -930,9 +1011,11 @@ begin
             (select round(avg(r.score), 1) from reviews r where r.week_id = v_week.id and r.submitted_at is not null) end,
         'suggester', case when v_week.revealed_at is not null then
             (select jsonb_build_object('user_id', m.user_id, 'name', m.display_name) from members m where m.user_id = v_album.suggested_by) end,
-        'my_review', (select review_json(r) from reviews r where r.week_id = v_week.id and r.user_id = v_me)) end,
+        'my_review', (select review_json(r) || jsonb_build_object('thread', thread_json(v_week.id, null, r.user_id))
+                        from reviews r where r.week_id = v_week.id and r.user_id = v_me)) end,
     'my_listen', (select jsonb_build_object('score', l.score, 'favorite_track', l.favorite_track,
-                    'would_relisten', l.would_relisten, 'body', l.body, 'listened_on', l.listened_on, 'updated_at', l.updated_at)
+                    'would_relisten', l.would_relisten, 'body', l.body, 'listened_on', l.listened_on, 'updated_at', l.updated_at,
+                    'thread', thread_json(null, p_album, v_me))
                     from listens l where l.album_id = p_album and l.user_id = v_me),
     'heard_by', (select coalesce(jsonb_agg(m.display_name order by l.created_at), '[]'::jsonb)
                    from listens l join members m on m.user_id = l.user_id
@@ -942,7 +1025,8 @@ begin
         select jsonb_build_object('kind', 'review', 'user_id', r.user_id, 'name', m.display_name,
                  'score', case when v_unlocked then r.score end,
                  'would_relisten', case when v_unlocked then r.would_relisten end,
-                 'favorite_track', r.favorite_track, 'body', r.body, 'is_late', r.is_late, 'at', r.submitted_at) as j,
+                 'favorite_track', r.favorite_track, 'body', r.body, 'is_late', r.is_late, 'at', r.submitted_at,
+                 'thread', thread_json(v_week.id, null, r.user_id)) as j,
                case when v_unlocked then r.score end as sort_score, r.submitted_at as at
           from reviews r join members m on m.user_id = r.user_id
          where r.week_id = v_week.id and r.submitted_at is not null and r.user_id <> v_me
@@ -951,7 +1035,8 @@ begin
                  'score', case when v_unlocked then l.score end,
                  'would_relisten', case when v_unlocked then l.would_relisten end,
                  'favorite_track', l.favorite_track, 'body', l.body, 'heard_before', v_week.id is not null,
-                 'listened_on', l.listened_on, 'at', l.updated_at),
+                 'listened_on', l.listened_on, 'at', l.updated_at,
+                 'thread', thread_json(null, p_album, l.user_id)),
                case when v_unlocked then l.score end, l.updated_at
           from listens l join members m on m.user_id = l.user_id
          where l.album_id = p_album and l.user_id <> v_me) x) end
@@ -1044,6 +1129,78 @@ begin
     perform forget_album(v_id);
   end if;
   return jsonb_build_object('album_id', v_id, 'records', get_records());
+end $$;
+
+-- =====================================================================
+-- Replies and reactions
+-- =====================================================================
+-- Anyone in the club can reply to a review they can read, and react to it with any emoji (the
+-- same emoji again takes it back). Club reviews open up at the reveal; listens stay sealed while
+-- their album waits in the pool. Each call sends back that review's replies and reactions.
+-- There are no notifications for these: they show up the next time the review is opened.
+
+create or replace function public.check_thread(p_week int, p_album uuid, p_author uuid) returns void
+language plpgsql stable security definer set search_path = public, pg_temp as $$
+declare v_state text := thread_state(p_week, p_album, p_author);
+begin
+  if v_state = 'sealed' then
+    raise exception 'That review is still sealed. Replies and reactions open once it''s revealed.';
+  elsif v_state <> 'open' then
+    raise exception 'That review isn''t there any more.';
+  end if;
+end $$;
+
+create or replace function public.add_reply(p_week int, p_album uuid, p_author uuid, p_body text) returns jsonb
+language plpgsql volatile security definer set search_path = public, pg_temp as $$
+declare
+  v_member members := require_member();
+  v_body text := regexp_replace(coalesce(p_body, ''), '^\s+|\s+$', '', 'g');
+begin
+  perform tick();
+  if v_body = '' then raise exception 'Write something first.'; end if;
+  if char_length(v_body) > 1000 then raise exception 'Keep replies to 1,000 characters or fewer.'; end if;
+  perform check_thread(p_week, p_album, p_author);
+  insert into replies (week_id, album_id, author, user_id, body, created_at)
+  values (p_week, p_album, p_author, v_member.user_id, v_body, clock());
+  return thread_json(p_week, p_album, p_author);
+end $$;
+
+-- You can delete your own replies.
+create or replace function public.delete_reply(p_id bigint) returns jsonb
+language plpgsql volatile security definer set search_path = public, pg_temp as $$
+declare
+  v_member members := require_member();
+  v_reply replies;
+begin
+  select * into v_reply from replies where id = p_id;
+  if not found then raise exception 'That reply is already gone.'; end if;
+  if v_reply.user_id <> v_member.user_id then raise exception 'You can only delete your own replies.'; end if;
+  delete from replies where id = p_id;
+  return thread_json(v_reply.week_id, v_reply.album_id, v_reply.author);
+end $$;
+
+-- React with an emoji, or take that reaction back. Any single emoji works; the app checks it's
+-- an emoji, and this only makes sure it's short, has no spaces and isn't plain text.
+create or replace function public.toggle_reaction(p_week int, p_album uuid, p_author uuid, p_emoji text) returns jsonb
+language plpgsql volatile security definer set search_path = public, pg_temp as $$
+declare
+  v_member members := require_member();
+  v_emoji text := coalesce(p_emoji, '');
+begin
+  perform tick();
+  if v_emoji = '' or char_length(v_emoji) > 16 or v_emoji ~ '[\x01-\x20\x7f]' or v_emoji !~ '[^\x01-\x7f]' then
+    raise exception 'Pick one emoji to react with.';
+  end if;
+  perform check_thread(p_week, p_album, p_author);
+  delete from reactions x
+   where x.author = p_author and x.user_id = v_member.user_id and x.emoji = v_emoji
+     and x.week_id is not distinct from p_week and x.album_id is not distinct from p_album;
+  if not found then
+    insert into reactions (week_id, album_id, author, user_id, emoji, created_at)
+    values (p_week, p_album, p_author, v_member.user_id, v_emoji, clock())
+    on conflict do nothing;
+  end if;
+  return thread_json(p_week, p_album, p_author);
 end $$;
 
 -- =====================================================================
@@ -1378,10 +1535,12 @@ alter table public.listens enable row level security;
 alter table public.saved enable row level security;
 alter table public.push_subscriptions enable row level security;
 alter table public.push_outbox enable row level security;
+alter table public.replies enable row level security;
+alter table public.reactions enable row level security;
 
 revoke all on table public.club, public.members, public.albums, public.weeks, public.locks,
   public.paused_weeks, public.heard, public.reviews, public.spotify_token, public.listens, public.saved,
-  public.push_subscriptions, public.push_outbox
+  public.push_subscriptions, public.push_outbox, public.replies, public.reactions
   from anon, authenticated;
 
 revoke execute on all functions in schema public from public, anon, authenticated;
@@ -1406,7 +1565,10 @@ grant execute on function
   public.set_saved(uuid, jsonb, boolean),
   public.save_push_subscription(jsonb, text),
   public.delete_push_subscription(text),
-  public.send_test_push()
+  public.send_test_push(),
+  public.add_reply(int, uuid, uuid, text),
+  public.delete_reply(bigint),
+  public.toggle_reaction(int, uuid, uuid, text)
 to authenticated;
 
 -- Only the notification sender (signed in with the project's service key) may claim notifications.
